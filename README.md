@@ -252,6 +252,9 @@ The AP card uses the same websocket pattern and supports search, sort, and
 filters for online state, profile, model, and uplink. It shows AP inventory
 fields such as alias, MAC, IP, firmware, association count, uplink, serial
 number, and ONU optical/status details when hardware status polling is enabled.
+ONUs seen only on port `80` appear under their reporting OLT with optical and
+ONU status sensors. If port `8080` later reports the same serial, AP entities
+are added to the existing device and its optical sensor IDs are kept.
 
 Source ownership is intentionally strict:
 

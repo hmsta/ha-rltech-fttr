@@ -18,6 +18,7 @@ from .models import (
     MQTT_AP_HEALTH_KEYS,
     RltechAp,
     RltechApDetail,
+    normalize_sn,
     RltechData,
     RltechStation,
 )
@@ -333,6 +334,8 @@ def merge_ap_health_update(
     """Merge one MQTT AP health update for an AP already known from HTTP."""
     if update is None or update.mac not in data.aps:
         return data
+    if mqtt_status_ap_mac(data, update.mac, _normalize_sn(update.pon_sn)) is None:
+        return data
     aps = dict(data.aps)
     ap = aps[update.mac]
     aps[update.mac] = replace(
@@ -397,6 +400,20 @@ def merge_ap_health_update(
     return replace(data, aps=aps, ap_details=details)
 
 
+def mqtt_status_ap_mac(
+    data: RltechData, mac: str | None, serial: str | None,
+) -> str | None:
+    """Match a lifecycle report without accepting contradictory MAC/serial pairs."""
+    serial = normalize_sn(serial)
+    if mac in data.aps:
+        known_serial = normalize_sn(data.aps[mac].sn)
+        return mac if serial is None or known_serial in {None, serial} else None
+    if serial is None:
+        return None
+    matches = [ap.mac for ap in data.aps.values() if normalize_sn(ap.sn) == serial]
+    return matches[0] if len(matches) == 1 else None
+
+
 def merge_ap_status_update(
     data: RltechData,
     update: MqttApStatusUpdate | None,
@@ -404,16 +421,7 @@ def merge_ap_status_update(
     """Merge one MQTT AP online/offline update for an AP already known from HTTP."""
     if update is None:
         return data
-    mac = update.mac if update.mac in data.aps else None
-    if mac is None and update.sn is not None:
-        mac = next(
-            (
-                ap_mac
-                for ap_mac, ap in data.aps.items()
-                if _normalize_sn(ap.sn) == update.sn
-            ),
-            None,
-        )
+    mac = mqtt_status_ap_mac(data, update.mac, update.sn)
     if mac is None:
         return data
 
@@ -483,7 +491,7 @@ def _preserve_live_ap_fields(
     """Return AP rows with MQTT-fresher values kept for known APs."""
     aps = dict(fresh.aps)
     for mac, current_ap in current.aps.items():
-        if mac not in aps:
+        if mac not in aps or normalize_sn(aps[mac].sn) != normalize_sn(current_ap.sn):
             continue
         previous_ap = previous.aps.get(mac) if previous is not None else None
         authoritative_fields = live_ap_fields.get(mac, set())
@@ -548,7 +556,9 @@ def _preserve_live_ap_detail_fields(
     """Return AP details with MQTT AP health fields retained."""
     details = dict(fresh.ap_details)
     for mac, current_detail in current.ap_details.items():
-        if mac not in fresh.aps:
+        if mac not in fresh.aps or mac not in current.aps or (
+            normalize_sn(fresh.aps[mac].sn) != normalize_sn(current.aps[mac].sn)
+        ):
             continue
         fresh_detail = details.get(mac)
         if fresh_detail is None:

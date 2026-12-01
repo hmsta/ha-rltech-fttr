@@ -12,6 +12,7 @@ from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers import issue_registry as ir
@@ -60,7 +61,8 @@ from .const import (
     CONF_STATION_STALE_AFTER,
 )
 from .hostname_enrichment import enrich_from_home_assistant_dhcp
-from .models import RltechData
+from .identifiers import ChildDeviceIdentities
+from .models import RltechData, normalize_sn
 from .mqtt import (
     clear_offline_ap_mqtt_health,
     MqttApHealthUpdate,
@@ -71,6 +73,7 @@ from .mqtt import (
     merge_ap_health_update,
     merge_ap_status_update,
     merge_station_updates,
+    mqtt_status_ap_mac,
     preserve_live_overlay,
 )
 from .oui_enrichment import enrich_station_vendors
@@ -92,6 +95,15 @@ class RltechCoordinator(DataUpdateCoordinator[RltechData]):
     ) -> None:
         self.config_entry = entry
         self.client = client
+        self.child_identities = ChildDeviceIdentities(
+            entry.entry_id,
+            (
+                identifier
+                for device in dr.async_entries_for_config_entry(dr.async_get(hass), entry.entry_id)
+                for domain, identifier in device.identifiers
+                if domain == DOMAIN
+            ),
+        )
         self._last_data: RltechData | None = None
         self._mqtt_manager: RltechMqttManager | None = None
         self._station_aging_unsub: CALLBACK_TYPE | None = None
@@ -162,6 +174,14 @@ class RltechCoordinator(DataUpdateCoordinator[RltechData]):
             _LOGGER.debug("Unable to enrich station hostnames from DHCP cache: %s", err)
         data = enrich_station_vendors(data)
         current = self._last_data
+        if ap_inventory_succeeded and current is not None:
+            for mac in tuple(self._mqtt_ap_field_updates):
+                if (
+                    mac not in http_inventory_aps or mac not in current.aps
+                    or normalize_sn(http_inventory_aps[mac].sn)
+                    != normalize_sn(current.aps[mac].sn)
+                ):
+                    del self._mqtt_ap_field_updates[mac]
         live_ap_fields = self._fresh_mqtt_ap_fields(now)
         if current is not None and (current is not previous or live_ap_fields):
             data = preserve_live_overlay(
@@ -270,7 +290,10 @@ class RltechCoordinator(DataUpdateCoordinator[RltechData]):
             data = enrich_station_vendors(data)
             data = self._age_stations(data, now)
         elif cmd == "XReport_ExtendInfo" and isinstance(update, MqttApHealthUpdate):
-            data = merge_ap_health_update(data, update, now=now)
+            merged = merge_ap_health_update(data, update, now=now)
+            if merged is data:
+                return
+            data = merged
             data = clear_offline_ap_mqtt_health(data)
             if update.mac in data.aps:
                 self._ap_ip_ownership.observe_mqtt_status(
@@ -289,7 +312,7 @@ class RltechCoordinator(DataUpdateCoordinator[RltechData]):
             update, MqttApStatusUpdate
         ):
             data = merge_ap_status_update(data, update)
-            mac = self._mqtt_status_ap_mac(update, data)
+            mac = mqtt_status_ap_mac(data, update.mac, update.sn)
             if mac is not None:
                 self._ap_ip_ownership.observe_mqtt_status(
                     data.aps,
@@ -406,27 +429,6 @@ class RltechCoordinator(DataUpdateCoordinator[RltechData]):
             else:
                 self._mqtt_ap_field_updates.pop(mac, None)
         return fresh
-
-    @staticmethod
-    def _mqtt_status_ap_mac(
-        update: MqttApStatusUpdate, data: RltechData
-    ) -> str | None:
-        """Resolve an MQTT status notification to a known AP MAC."""
-        if update.mac in data.aps:
-            return update.mac
-        if update.sn is None:
-            return None
-        normalized_sn = update.sn.replace(":", "").replace("-", "").upper()
-        return next(
-            (
-                mac
-                for mac, ap in data.aps.items()
-                if ap.sn
-                and ap.sn.replace(":", "").replace("-", "").upper()
-                == normalized_sn
-            ),
-            None,
-        )
 
     def _async_set_live_overlay_data(self, data: RltechData) -> None:
         """Publish MQTT overlay data without delaying the next HTTP poll."""

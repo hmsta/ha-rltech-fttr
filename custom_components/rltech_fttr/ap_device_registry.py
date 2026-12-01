@@ -27,7 +27,7 @@ def ap_configuration_url(ap: RltechAp) -> str | None:
 
 
 def ap_device_registry_updates(
-    ap: RltechAp,
+    ap: RltechAp | None,
     device: Any,
     *,
     parent_device_id: str | None,
@@ -36,12 +36,13 @@ def ap_device_registry_updates(
     """Return safe AP device registry updates for mutable metadata only."""
     updates: dict[str, Any] = {}
 
-    if ap.version and getattr(device, "sw_version", None) != ap.version:
+    if ap is not None and ap.version and getattr(device, "sw_version", None) != ap.version:
         updates["sw_version"] = ap.version
 
-    configuration_url = ap_configuration_url(ap)
-    if getattr(device, "configuration_url", None) != configuration_url:
-        updates["configuration_url"] = configuration_url
+    if ap is not None:
+        configuration_url = ap_configuration_url(ap)
+        if getattr(device, "configuration_url", None) != configuration_url:
+            updates["configuration_url"] = configuration_url
 
     if (
         parent_device_id

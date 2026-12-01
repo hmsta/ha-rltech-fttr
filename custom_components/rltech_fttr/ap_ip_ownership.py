@@ -7,7 +7,7 @@ from datetime import datetime
 from ipaddress import ip_address
 from typing import Mapping
 
-from .models import RltechAp, RltechData
+from .models import RltechAp, RltechData, count_ap_serials, normalize_sn
 
 
 def normalize_ap_ip(value: str | None) -> str | None:
@@ -25,6 +25,7 @@ class ApIpClaim:
     """Latest accepted IP and online state for one AP."""
 
     mac: str
+    serial: str | None
     ip: str | None
     online: bool | None
     observed_at: datetime
@@ -75,9 +76,18 @@ class ApIpOwnershipTracker:
         """Accept online AP IP claims from one successful HTTP inventory poll."""
         before = self._state()
         protected_fields = protected_fields or {}
+        counts = count_ap_serials(aps.values())
+        for mac, claim in tuple(self._claims.items()):
+            if mac not in aps and claim.serial is not None and counts[claim.serial] == 1:
+                # The same serial has a new MAC in this complete inventory.
+                del self._claims[mac]
         for mac, ap in aps.items():
             old = self._claims.get(mac)
             protected = protected_fields.get(mac, set())
+            serial = normalize_sn(ap.sn)
+            if old is not None and old.serial != serial:
+                old = None
+                protected = set()
 
             if "online" in protected and old is not None:
                 online = old.online
@@ -104,6 +114,7 @@ class ApIpOwnershipTracker:
                 source = "http"
             self._claims[mac] = ApIpClaim(
                 mac=mac,
+                serial=serial,
                 ip=current_ip,
                 online=online,
                 observed_at=now if changed else old.observed_at,
@@ -125,6 +136,9 @@ class ApIpOwnershipTracker:
         """Accept one known AP MQTT lifecycle report."""
         before = self._state()
         old = self._claims.get(mac)
+        serial = normalize_sn(aps[mac].sn) if mac in aps else None
+        if old is not None and old.serial != serial:
+            old = None
         current_ip = old.ip if old is not None else None
         preferred_owner: tuple[str, str] | None = None
         if online and (mqtt_ip := normalize_ap_ip(reported_ip)) is not None:
@@ -132,6 +146,7 @@ class ApIpOwnershipTracker:
             preferred_owner = (mqtt_ip, mac)
         self._claims[mac] = ApIpClaim(
             mac=mac,
+            serial=serial,
             ip=current_ip,
             online=online,
             observed_at=now,

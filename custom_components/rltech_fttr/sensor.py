@@ -37,13 +37,14 @@ from .ap_device_registry import ap_device_registry_updates, ap_parent_identifier
 from .coordinator import RltechCoordinator
 from .entity import (
     RltechEntity,
-    ap_device_info,
+    child_device_info,
     controller_device_info,
     legacy_olt_device_info,
 )
 from .identifiers import (
-    ap_sensor_object_id,
-    ap_sensor_unique_id,
+    child_device_identifier,
+    child_entity_object_id,
+    child_entity_unique_id,
     controller_sensor_object_id,
     lan_port_sensor_object_id,
 )
@@ -55,6 +56,7 @@ from .models import (
     RltechLanPonPort,
     RltechLanPort,
     RltechOltStatus,
+    normalize_sn,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -447,11 +449,16 @@ async def async_setup_entry(
         entry.data.get("enable_olt_status", DEFAULT_ENABLE_HARDWARE_STATUS),
     )
     mqtt_enabled = entry.data.get(CONF_ENABLE_MQTT, DEFAULT_ENABLE_MQTT)
-    ap_detail_sensors = tuple(
+    onu_sensors = tuple(
         description
         for description in AP_DETAIL_SENSORS
-        if hardware_status_enabled
-        or (mqtt_enabled and description.key in MQTT_AP_HEALTH_KEYS)
+        if hardware_status_enabled and description.key not in MQTT_AP_HEALTH_KEYS
+    )
+    ap_health_sensors = tuple(
+        description
+        for description in AP_DETAIL_SENSORS
+        if (hardware_status_enabled or mqtt_enabled)
+        and description.key in MQTT_AP_HEALTH_KEYS
     )
     if hardware_status_enabled:
         entities.extend(
@@ -461,13 +468,14 @@ async def async_setup_entry(
     async_add_entities(entities)
 
     known_aps: set[str] = set()
+    known_onus: set[str] = set()
     known_lan_ports: set[int] = set()
     known_lanpon_ports: set[int] = set()
     known_legacy_sources: set[str] = set()
     known_legacy_lan_ports: set[tuple[str, int]] = set()
     known_legacy_lanpon_ports: set[tuple[str, int]] = set()
     last_ap_device_registry_signature: tuple[
-        tuple[str, str | None, str | None, str | None], ...
+        tuple[str, bool, str | None, str | None, str | None], ...
     ] = ()
     ap_device_registry_task: asyncio.Task[None] | None = None
     pending_ap_area_sns: set[str] = set()
@@ -479,28 +487,29 @@ async def async_setup_entry(
         nonlocal ap_device_registry_task
         nonlocal ap_registry_retry_after
         nonlocal last_ap_device_registry_signature
-        if coordinator.data is None:
+        data = coordinator.data
+        if data is None:
             return
         new_entities = []
-        new_aps: list[RltechAp] = []
-        for mac, ap in coordinator.data.aps.items():
-            if mac in known_aps:
+        children: dict[str, RltechAp | None] = {}
+        for hardware_id, ap in coordinator.child_identities.managed_aps(data.aps).items():
+            children.setdefault(hardware_id, ap)
+            if hardware_id in known_aps:
                 continue
-            if not ap.sn:
-                _LOGGER.warning("Skipping AP %s sensors because the AP row has no SN", mac)
-                continue
-            known_aps.add(mac)
-            new_aps.append(ap)
+            known_aps.add(hardware_id)
+            pending_ap_area_sns.add(hardware_id)
             new_entities.extend(
-                RltechApSensor(entry, coordinator, mac, description)
+                RltechApSensor(entry, coordinator, hardware_id, description)
                 for description in AP_SENSORS
             )
-            if ap_detail_sensors:
-                new_entities.extend(
-                    RltechApDetailSensor(entry, coordinator, mac, description)
-                    for description in ap_detail_sensors
-                )
+            new_entities.extend(
+                RltechApDetailSensor(entry, coordinator, hardware_id, description)
+                for description in ap_health_sensors
+            )
         if hardware_status_enabled:
+            for serial in sorted(data.onu_only_serials()):
+                if (hardware_id := coordinator.child_identities.resolve(serial)) is not None:
+                    children.setdefault(hardware_id, None)
             for port in coordinator.data.lan_ports:
                 if port in known_lan_ports:
                     continue
@@ -557,26 +566,30 @@ async def async_setup_entry(
                         )
                         for description in LANPON_PORT_SENSORS
                     )
+            for hardware_id in children.keys() - known_onus:
+                known_onus.add(hardware_id)
+                new_entities.extend(
+                    RltechApDetailSensor(entry, coordinator, hardware_id, description)
+                    for description in onu_sensors
+                )
         if new_entities:
             async_add_entities(new_entities)
-        pending_ap_area_sns.update(ap.sn for ap in new_aps if ap.sn)
-        aps_with_sn = [ap for ap in coordinator.data.aps.values() if ap.sn]
         ap_source_hosts = {
-            ap.sn: detail.source_host
-            for ap in aps_with_sn
-            if (detail := coordinator.data.onu_for_ap(ap)) is not None
+            hardware_id: detail.source_host
+            for hardware_id in children
+            if (detail := data.onu_by_serial.get(normalize_sn(hardware_id))) is not None
             and detail.source_host
-            and ap.sn
         }
         ap_device_registry_signature = tuple(
             sorted(
                 (
-                    ap.sn or "",
-                    ap.version,
-                    ap.ip,
-                    ap_source_hosts.get(ap.sn or ""),
+                    hardware_id,
+                    ap is not None,
+                    ap.version if ap else None,
+                    ap.ip if ap else None,
+                    ap_source_hosts.get(hardware_id),
                 )
-                for ap in aps_with_sn
+                for hardware_id, ap in children.items()
             )
         )
         signature_changed = (
@@ -588,7 +601,7 @@ async def async_setup_entry(
         )
         loop_time = asyncio.get_running_loop().time()
         retry_due = loop_time >= ap_registry_retry_after
-        if aps_with_sn and (
+        if children and (
             signature_changed
             or (
                 (pending_ap_area_sns or pending_ap_registry_sns)
@@ -602,7 +615,7 @@ async def async_setup_entry(
             if signature_changed and task_running:
                 ap_device_registry_task.cancel()
             area_sns = set(pending_ap_area_sns)
-            attempted_sns = {ap.sn for ap in aps_with_sn if ap.sn}
+            attempted_sns = set(children)
             known_olt_hosts = set(coordinator.data.legacy_sources)
             known_olt_hosts.add(_entry_host(entry))
 
@@ -610,7 +623,7 @@ async def async_setup_entry(
                 unresolved = await _async_sync_ap_device_registry(
                     hass,
                     entry,
-                    aps_with_sn,
+                    children,
                     area_sns=area_sns,
                     known_olt_hosts=known_olt_hosts,
                     source_hosts=ap_source_hosts,
@@ -640,7 +653,7 @@ async def async_setup_entry(
 async def _async_sync_ap_device_registry(
     hass: HomeAssistant,
     entry: ConfigEntry,
-    aps: list[RltechAp],
+    children: dict[str, RltechAp | None],
     *,
     area_sns: set[str],
     known_olt_hosts: set[str],
@@ -650,12 +663,12 @@ async def _async_sync_ap_device_registry(
     area_id = entry.data.get(CONF_AP_AREA_ID)
     device_registry = dr.async_get(hass)
     controller_host = _entry_host(entry)
-    pending = {ap.sn: ap for ap in aps if ap.sn}
+    pending = children
     for _ in range(5):
         remaining = {}
         for sn, ap in pending.items():
             device = device_registry.async_get_device(
-                identifiers={(DOMAIN, f"{entry.entry_id}_ap_{sn}")},
+                identifiers={(DOMAIN, child_device_identifier(entry.entry_id, sn))},
             )
             if device is None:
                 remaining[sn] = ap
@@ -809,24 +822,17 @@ class RltechApSensor(RltechEntity, SensorEntity):
         self,
         entry: ConfigEntry,
         coordinator: RltechCoordinator,
-        mac: str,
+        hardware_id: str,
         description: ApSensorDescription,
     ) -> None:
         super().__init__(entry, coordinator)
-        self._mac = mac
+        self._hardware_id = hardware_id
         self.entity_description = description
-        ap = self._ap
-        unique_id = ap_sensor_unique_id(entry.entry_id, ap, description.key)
-        if unique_id is None:
-            raise ValueError(f"AP {mac} has no SN")
-        self._attr_unique_id = unique_id
+        self._attr_unique_id = child_entity_unique_id(entry.entry_id, hardware_id, description.key)
         self._attr_name = SENSOR_NAMES[description.key]
-        object_id = ap_sensor_object_id(ap, description.key)
-        if object_id is None:
-            raise ValueError(f"AP {mac} has no SN")
         _set_entity_object_id(
             self,
-            object_id,
+            child_entity_object_id(hardware_id, description.key),
         )
 
     @property
@@ -855,9 +861,10 @@ class RltechApSensor(RltechEntity, SensorEntity):
             if self.coordinator.data is not None
             else None
         )
-        return ap_device_info(
+        return child_device_info(
+            self.coordinator.hass,
             self.config_entry,
-            self._mac,
+            self._hardware_id,
             ap,
             source_host=detail.source_host if detail else None,
         )
@@ -866,11 +873,13 @@ class RltechApSensor(RltechEntity, SensorEntity):
     def _ap(self) -> RltechAp | None:
         if self.coordinator.data is None:
             return None
-        return self.coordinator.data.aps.get(self._mac)
+        return self.coordinator.child_identities.managed_aps(
+            self.coordinator.data.aps
+        ).get(self._hardware_id)
 
 
 class RltechApDetailSensor(RltechEntity, SensorEntity):
-    """Slow managed AP detail sensor."""
+    """A MAC-backed AP health sensor or serial-backed ONU sensor."""
 
     entity_description: ApDetailSensorDescription
 
@@ -878,36 +887,24 @@ class RltechApDetailSensor(RltechEntity, SensorEntity):
         self,
         entry: ConfigEntry,
         coordinator: RltechCoordinator,
-        mac: str,
+        hardware_id: str,
         description: ApDetailSensorDescription,
     ) -> None:
         super().__init__(entry, coordinator)
-        self._mac = mac
+        self._hardware_id = hardware_id
+        self._serial = normalize_sn(hardware_id)
+        self._is_ap_health = description.key in MQTT_AP_HEALTH_KEYS
         self.entity_description = description
-        ap = self._ap
-        unique_id = ap_sensor_unique_id(entry.entry_id, ap, description.key)
-        if unique_id is None:
-            raise ValueError(f"AP {mac} has no SN")
-        self._attr_unique_id = unique_id
+        self._attr_unique_id = child_entity_unique_id(entry.entry_id, hardware_id, description.key)
         self._attr_name = SENSOR_NAMES[description.key]
-        object_id = ap_sensor_object_id(ap, description.key)
-        if object_id is None:
-            raise ValueError(f"AP {mac} has no SN")
         _set_entity_object_id(
             self,
-            object_id,
+            child_entity_object_id(hardware_id, description.key),
         )
 
     @property
     def native_value(self) -> int | float | str | datetime | None:
         detail = self._detail
-        ap = self._ap
-        if (
-            self.entity_description.key in MQTT_AP_HEALTH_KEYS
-            and ap is not None
-            and ap.online is False
-        ):
-            return None
         return self.entity_description.value_fn(detail) if detail else None
 
     @property
@@ -922,32 +919,32 @@ class RltechApDetailSensor(RltechEntity, SensorEntity):
     @property
     def device_info(self):
         ap = self._ap
-        detail = (
-            self.coordinator.data.onu_for_ap(ap)
-            if self.coordinator.data is not None
-            else None
-        )
-        return ap_device_info(
+        data = self.coordinator.data
+        detail = data.onu_by_serial.get(self._serial) if data else None
+        return child_device_info(
+            self.coordinator.hass,
             self.config_entry,
-            self._mac,
+            self._hardware_id,
             ap,
             source_host=detail.source_host if detail else None,
         )
 
     @property
     def _ap(self) -> RltechAp | None:
-        if self.coordinator.data is None:
+        data = self.coordinator.data
+        if data is None:
             return None
-        return self.coordinator.data.aps.get(self._mac)
+        return self.coordinator.child_identities.managed_aps(data.aps).get(self._hardware_id)
 
     @property
     def _detail(self) -> RltechApDetail | None:
         data = self.coordinator.data
         if data is None:
             return None
-        if self.entity_description.key in MQTT_AP_HEALTH_KEYS:
-            return data.ap_details.get(self._mac)
-        return data.onu_for_ap(self._ap)
+        if self._is_ap_health:
+            ap = self._ap
+            return data.ap_details.get(ap.mac) if ap and ap.online is not False else None
+        return data.onu_by_serial.get(self._serial)
 
 
 class RltechLanPortSensor(RltechEntity, SensorEntity):

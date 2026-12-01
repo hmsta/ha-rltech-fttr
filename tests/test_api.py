@@ -1697,7 +1697,7 @@ def test_ap_sensor_unique_id_prefers_serial() -> None:
     )
 
     assert (
-        identifiers.ap_sensor_unique_id("entry", ap, "assoc_count")
+        identifiers.child_entity_unique_id("entry", ap.sn, "assoc_count")
         == "entry_ap_RLGM3BB8DCD0_assoc_count"
     )
     assert identifiers.AP_SENSOR_KEYS[:4] == ("online", "assoc_count", "profile", "alias")
@@ -1714,7 +1714,7 @@ def test_stable_sensor_object_ids_use_hardware_identity() -> None:
     )
 
     assert (
-        identifiers.ap_sensor_object_id(ap, "profile")
+        identifiers.child_entity_object_id(ap.sn, "profile")
         == "rltech_ap_rlgm3bb8e070_profile"
     )
     assert (
@@ -1737,8 +1737,236 @@ def test_ap_hardware_id_does_not_use_dev_sn() -> None:
         dev_sn="RL2024090300001",
     )
 
-    assert identifiers.ap_hardware_id(ap) is None
-    assert identifiers.ap_sensor_unique_id("entry", ap, "assoc_count") is None
+    identities = identifiers.ChildDeviceIdentities("entry", [])
+    assert identities.resolve(ap.sn, from_ap=True) is None
+
+
+def test_child_identity_reuses_first_registry_identifier_after_restart() -> None:
+    serial = "RLGM3BB8DCD0"
+    ap_serial = "rlgm-3bb8dcd0"
+    for first_serial, from_ap, expected in (
+        (serial, False, serial),
+        (ap_serial, True, ap_serial),
+    ):
+        identities = identifiers.ChildDeviceIdentities("entry", [])
+        hardware_id = identities.resolve(first_serial, from_ap=from_ap)
+        assert hardware_id == expected
+        device_id = identifiers.child_device_identifier("entry", hardware_id)
+        optical_id = identifiers.child_entity_unique_id("entry", hardware_id, "optical_rx_power")
+        assert identities.resolve(ap_serial, from_ap=True) == hardware_id
+
+        after_restart = identifiers.ChildDeviceIdentities("entry", [device_id])
+        assert after_restart.resolve(serial) == hardware_id
+        assert after_restart.resolve(ap_serial, from_ap=True) == hardware_id
+        assert after_restart.resolve(serial, from_ap=True) == hardware_id
+        assert identifiers.child_entity_unique_id(
+            "entry", after_restart.resolve(ap_serial, from_ap=True), "optical_rx_power"
+        ) == optical_id
+
+
+def test_ambiguous_registry_serials_do_not_claim_a_new_identity() -> None:
+    identities = identifiers.ChildDeviceIdentities(
+        "entry", ["entry_ap_rlgm-3bb8dcd0", "entry_ap_RLGM-3BB8DCD0"],
+    )
+    assert identities.resolve("RLGM3BB8DCD0") is None
+    assert identities.resolve("RLGM3BB8DCD0", from_ap=True) is None
+    assert identities.resolve("RLGM-3BB8DCD0", from_ap=True) == "RLGM-3BB8DCD0"
+
+
+def test_standalone_onu_conflicts_and_failed_source_keep_safe_owner() -> None:
+    sn = "RLGM3BB8DCD0"
+    now = datetime(2026, 8, 21, tzinfo=UTC)
+    online = models.RltechApDetail(sn=sn, source_host="olt", onu_status="online")
+    other = replace(online, source_host="slave")
+    invalid = {"NOTAVAILABLE": [online], "000000000000": [online]}
+
+    def merge(candidates, *, previous=None, hosts=("olt", "slave")):
+        return api._merge_legacy_onu_readings(
+            {}, candidates, previous, now=now, successful_hosts=set(hosts),
+        )
+
+    assert not merge({sn: [online, other], **invalid})
+    assert not merge({sn: [replace(online, onu_status="offline"),
+                           replace(other, onu_status="offline")]})
+    discovered = merge({sn: [online, replace(other, onu_status="offline")]})
+    assert discovered == {sn: replace(online, last_update=now)}
+    previous = models.RltechData(onu_by_serial=discovered)
+    assert merge({}, previous=previous, hosts=("slave",)) == discovered
+    assert merge(
+        {sn: [replace(other, onu_status="offline")]},
+        previous=previous, hosts=("slave",),
+    ) == discovered
+    assert merge({sn: [other]}, previous=previous, hosts=("slave",))[sn].source_host == "slave"
+    assert merge({sn: [online, other]}, previous=previous) == discovered
+    assert not merge({}, previous=previous)
+
+
+def test_two_onu_interfaces_on_same_olt_are_not_silently_overwritten() -> None:
+    sn = "RLGM3BB8DCD0"
+    details = api.parse_legacy_onu_mgmt(
+        'R("0/1/2","RLGM-3BB8DCD0","","-1.8/-15.4","online","17","","0");'
+        'R("0/2/7","RLGM3BB8DCD0","","-2.2/-19.4","online","17","","0");',
+        source_host="olt",
+    )
+    now = datetime(2026, 8, 21, tzinfo=UTC)
+    assert len(details[sn]) == 2
+    assert not api._merge_legacy_onu_readings(
+        {}, details, None, now=now, successful_hosts={"olt"},
+    )
+    old_interface, new_interface = details[sn]
+    readings = api._merge_legacy_onu_readings(
+        {}, {sn: [replace(old_interface, onu_status="offline"), new_interface]},
+        None, now=now, successful_hosts={"olt"},
+    )
+    assert readings[sn].interface == "0/2/7"
+    assert readings[sn].optical_rx_power == -19.4
+
+
+def test_port80_pagination_retains_conflicting_observations_but_dedupes_same_interface():
+    sn = "RLGM3BB8DCD0"
+    first = 'R("0/1/2","RLGM-3BB8DCD0","","-1.8/-15.4","online","17","","0");'
+    second = 'R("0/1/2","RLGM3BB8DCD0","","-1.8/-16.4","online","17","","0");'
+    conflict = 'R("0/2/7","RLGM3BB8DCD0","","-2.2/-19.4","online","17","","0");'
+    client = api.RltechClient("http://olt:8080", "u", "p")
+
+    async def replay(pages):
+        pending = iter(pages)
+
+        async def fetch_html(*_args):
+            return next(pending)
+
+        client.legacy_fetch_html = fetch_html
+        observations = await client._fetch_legacy_onu_details(None, "http://olt", 1)
+        return api._merge_legacy_onu_readings(
+            {}, observations, None, now=datetime(2026, 8, 21, tzinfo=UTC),
+            successful_hosts={"olt"},
+        )
+
+    assert asyncio.run(replay([first, second, ""]))[sn].optical_rx_power == -16.4
+    assert not asyncio.run(replay([first, second + conflict, ""]))
+
+
+def test_ap_serial_binding_survives_mac_changes_and_rejects_ambiguous_claims() -> None:
+    original = models.RltechAp(mac="44:95:3B:B8:DC:D0", sn="RLGM3BB8DCD0")
+    moved = replace(original, mac="44:95:3B:B8:DC:D1", sn="rlgm-3bb8dcd0")
+    replacement = replace(original, sn="RLGM3BB8DCD2")
+    serial = original.sn
+    identities = identifiers.ChildDeviceIdentities("entry", [])
+    assert identities.managed_aps({original.mac: original}) == {serial: original}
+    assert not identities.managed_aps({original.mac: original, moved.mac: moved})
+    data = models.RltechData(
+        aps={original.mac: original, moved.mac: moved},
+        onu_by_serial={serial: models.RltechApDetail(sn=serial, onu_status="online")},
+    )
+    [row] = ap_inventory.ap_rows(data)
+    assert row["alias"] == f"ONU {serial}"
+    assert row["online"] is None
+    assert mqtt.mqtt_status_ap_mac(data, None, serial) is None
+    assert identities.managed_aps({moved.mac: moved, replacement.mac: replacement}) == {
+        serial: moved, replacement.sn: replacement,
+    }
+
+
+def test_duplicate_ap_mac_with_different_serials_has_no_ap_binding() -> None:
+    mac = "44953BB8DCD0"
+    rows = [{"Mac": mac, "SN": sn} for sn in ("RLGM3BB8DCD0", "RLGM3BB8DCD2")]
+    for ordered in (rows, rows[::-1]):
+        assert not api._normalize_ap_payloads([payload(ordered)])
+
+
+def test_reassigned_mac_cannot_inherit_old_ap_health_ip_or_mqtt_status() -> None:
+    mac = "44:95:3B:B8:DC:D0"
+    old = models.RltechAp(mac=mac, sn="RLGM3BB8DCD0", ip="192.0.2.53", online=True)
+    new = replace(old, sn="RLGM3BB8DCD2", ip=None, online=False)
+    previous = models.RltechData(
+        aps={mac: old}, ap_details={mac: models.RltechApDetail(cpu_usage=5)},
+    )
+    now = datetime(2026, 8, 21, tzinfo=UTC)
+    data = api.normalize_snapshot(
+        [payload([{"Mac": mac, "SN": new.sn, "Status": "0"}])], [],
+        olt_html=None, previous=previous, now=now,
+    )
+    assert not data.ap_details
+    protected = {mac: {"online", "ip"}}
+    merged = mqtt.preserve_live_overlay(previous, data, previous, live_ap_fields=protected)
+    assert merged.aps[mac] == new
+    assert not merged.ap_details
+    assert mqtt.merge_ap_status_update(
+        merged, mqtt.MqttApStatusUpdate(online=True, mac=mac, sn=old.sn, ip=old.ip),
+    ) is merged
+    assert mqtt.merge_ap_health_update(
+        merged, mqtt.MqttApHealthUpdate(mac=mac, pon_sn=old.sn, cpu_usage=5), now=now,
+    ) is merged
+    tracker = ap_ip_ownership.ApIpOwnershipTracker()
+    tracker.observe_http_inventory(previous.aps, now=now)
+    tracker.observe_http_inventory(data.aps, now=now, protected_fields=protected)
+    assert tracker.apply(data).aps[mac].ip is None
+
+
+def test_ap_mac_change_releases_old_ip_claim_for_the_same_serial() -> None:
+    now = datetime(2026, 8, 21, tzinfo=UTC)
+    ap = models.RltechAp(
+        mac="44:95:3B:B8:DC:D0", sn="RLGM3BB8DCD0", ip="192.0.2.53", online=True,
+    )
+    moved = replace(ap, mac="44:95:3B:B8:DC:D1", sn="rlgm-3bb8dcd0")
+    tracker = ap_ip_ownership.ApIpOwnershipTracker()
+    tracker.observe_http_inventory({ap.mac: ap}, now=now)
+    tracker.observe_http_inventory({moved.mac: moved}, now=now + timedelta(seconds=60))
+    assert tracker.claim_for(ap.mac) is None
+    assert not tracker.conflicts
+    assert tracker.apply(models.RltechData(aps={moved.mac: moved})).aps[moved.mac].ip == ap.ip
+
+
+async def _replay_onu_then_ap():
+    """Fetch a standalone ONU, then the same serial from both ports."""
+    sn = "RLGM3BB8DCD0"
+    ap_page = [{"SN": "rlgm-3bb8dcd0", "Mac": "44953BB8DCD0", "Status": "1",
+                "Alias": "Promoted AP", "IP": "192.0.2.53"}]
+
+    class ReplayClient(api.RltechClient):
+        ap_visible = False
+
+        async def login(self, session):
+            if not self.ap_visible:
+                raise api.AccountBusyError("fixture: port 8080 still starting")
+
+        async def logout(self, session):
+            pass
+
+        async def fetch_ap_page(self, session, *, page, page_size):
+            return payload(ap_page)
+
+        async def _fetch_legacy_source(self, session, base_url, **kwargs):
+            rows = {}
+            if base_url == "http://slave":
+                rows = api.parse_legacy_onu_mgmt(
+                    'R("0/1/2","RLGM-3BB8DCD0","","-1.8/-15.4","online","17","","0");',
+                    source_host="slave",
+                )
+            return models.RltechOltStatus(), {}, {}, rows
+
+    client = ReplayClient(
+        "http://olt:8080", "u", "p", legacy_base_urls=["http://olt", "http://slave"],
+    )
+    first = await client.fetch_snapshot(None, include_station_inventory=False)
+    client.ap_visible = True
+    second = await client.fetch_snapshot(None, previous=first, include_station_inventory=False)
+    assert set(first.onu_by_serial) == set(second.onu_by_serial) == {sn}
+    return first, second
+
+
+def test_onu_row_becomes_ap_row_when_inventory_catches_up() -> None:
+    first, second = asyncio.run(_replay_onu_then_ap())
+    assert not first.aps
+    assert first.last_success_8080 is None
+    [standalone] = ap_inventory.ap_rows(first)
+    [managed] = ap_inventory.ap_rows(second)
+    assert standalone["online"] is None
+    assert managed["online"] is True
+    assert standalone["onu_status"] == managed["onu_status"] == "online"
+    assert standalone["optical_rx_power"] == managed["optical_rx_power"] == -15.4
+    assert standalone["source_host"] == managed["source_host"] == "slave"
+    assert not second.onu_only_serials()
 
 
 def test_normalize_snapshot_preserves_ap_details() -> None:
@@ -1809,13 +2037,14 @@ def test_parse_legacy_port80_pages() -> None:
     assert lanpon_ports[1].temperature == 49.83
     assert lanpon_ports[1].voltage == 3.08
     assert lanpon_ports[1].current == 38.56
-    assert onu_rows["RLGM3BB8DCE0"].optical_tx_power == -1.79
-    assert onu_rows["RLGM3BB8DCE0"].optical_rx_power == -15.46
-    assert onu_rows["RLGM3BB8DCE0"].reg_off_time == datetime(
+    [onu] = onu_rows["RLGM3BB8DCE0"]
+    assert onu.optical_tx_power == -1.79
+    assert onu.optical_rx_power == -15.46
+    assert onu.reg_off_time == datetime(
         2026, 8, 21, 6, 12, 26, tzinfo=UTC
     )
-    assert onu_rows["RLGM3BB8DCE0"].last_down_cause == "none"
-    assert onu_rows["RLGM3BB8DCE0"].source_host == "172.20.11.1"
+    assert onu.last_down_cause == "none"
+    assert onu.source_host == "172.20.11.1"
 
 
 def test_last_down_cause_is_normalized_for_automations() -> None:
@@ -1888,7 +2117,8 @@ def test_legacy_onu_details_are_stored_by_normalized_ap_serial() -> None:
     )
 
     onu_by_serial = api._merge_legacy_onu_readings(
-        {ap.mac: ap}, details, previous, now=now,
+        {ap.mac: ap}, {sn: [detail] for sn, detail in details.items()}, previous,
+        now=now, successful_hosts={"olt"},
     )
     data = replace(previous, onu_by_serial=onu_by_serial)
 
@@ -2848,18 +3078,22 @@ def test_serial_onu_readings_keep_existing_ap_entity_ids_across_poll_failures() 
     healthy, failed_8080, failed_80 = asyncio.run(_replay_serial_onu_poll_failures())
 
     for data, optical_rx in ((healthy, -15.0), (failed_8080, -18.0), (failed_80, -18.0)):
-        assert len(data.aps) == len(data.onu_by_serial) == 50
-        assert "RLGM3BB8E032" not in data.onu_by_serial  # Unmatched port-80 row.
+        assert len(data.aps) == 50
+        assert len(data.onu_by_serial) == 51
+        assert data.onu_only_serials() == {"RLGM3BB8E032"}
         assert not data.ap_details
-        rows = {row["mac"]: row for row in ap_inventory.ap_rows(data)}
+        rows = {row.get("mac"): row for row in ap_inventory.ap_rows(data)}
+        assert rows[None]["alias"] == "ONU RLGM3BB8E032"
+        assert rows[None]["onu_status"] == "online"
+        assert rows[None]["optical_rx_power"] == optical_rx
         for mac, ap in data.aps.items():
             expected_serial = healthy.aps[mac].sn
             for sensor in identifiers.AP_SENSOR_KEYS:
-                assert identifiers.ap_sensor_unique_id("entry", ap, sensor) == (
+                assert identifiers.child_entity_unique_id("entry", ap.sn, sensor) == (
                     f"entry_ap_{expected_serial}_{sensor}"
                 )
-                assert identifiers.ap_sensor_object_id(ap, sensor) == (
-                    identifiers.ap_sensor_object_id(healthy.aps[mac], sensor)
+                assert identifiers.child_entity_object_id(ap.sn, sensor) == (
+                    identifiers.child_entity_object_id(healthy.aps[mac].sn, sensor)
                 )
             assert rows[mac]["optical_rx_power"] == optical_rx
             assert rows[mac]["optical_tx_power"] == -1.8

@@ -15,7 +15,13 @@ from homeassistant.helpers import entity_registry as er
 
 from .const import DOMAIN, SIGNAL_STATIONS_CHANGED
 from .ap_inventory import ap_rows
-from .identifiers import AP_SENSOR_KEYS, ap_sensor_unique_id
+from .identifiers import (
+    AP_SENSOR_KEYS,
+    ChildDeviceIdentities,
+    child_device_identifier,
+    child_entity_unique_id,
+)
+from .models import RltechData
 from .station_inventory import station_rows
 
 _PAGE_SIZE_MAX = 1000
@@ -198,7 +204,7 @@ async def websocket_get_access_points(
 
     rows = ap_rows(
         coordinator.data,
-        _ap_registry_info(hass, entry_id, coordinator.data),
+        _ap_registry_info(hass, entry_id, coordinator.data, coordinator.child_identities),
     )
     result = _table_result(
         rows,
@@ -385,9 +391,10 @@ def _uplink_label(row: dict[str, Any]) -> str:
 def _ap_registry_info(
     hass: HomeAssistant,
     entry_id: str,
-    data,
+    data: RltechData | None,
+    child_identities: ChildDeviceIdentities,
 ) -> dict[str, dict[str, object]]:
-    """Return current HA device/entity registry info, keyed by AP MAC."""
+    """Return registry links keyed by AP MAC or standalone ONU serial."""
     if data is None:
         return {}
 
@@ -405,18 +412,26 @@ def _ap_registry_info(
                 device_lookup[identifier] = device.id
 
     result: dict[str, dict[str, object]] = {}
-    for mac, ap in data.aps.items():
+    hardware_ids = {
+        ap.mac: hardware_id
+        for hardware_id, ap in child_identities.managed_aps(data.aps).items()
+    }
+    hardware_ids.update({
+        sn: child_identities.resolve(sn)
+        for sn in data.onu_only_serials()
+    })
+    for row_key, hardware_id in hardware_ids.items():
+        if hardware_id is None:
+            continue
         entities: dict[str, str] = {}
-        device_identifier = f"{entry_id}_ap_{ap.sn}" if ap.sn else None
+        identifier = child_device_identifier(entry_id, hardware_id)
         for key in AP_SENSOR_KEYS:
-            unique_id = ap_sensor_unique_id(entry_id, ap, key)
-            if unique_id is None:
-                continue
+            unique_id = child_entity_unique_id(entry_id, hardware_id, key)
             entity_id = entity_lookup.get(unique_id)
             if entity_id:
                 entities[key] = entity_id
-        result[mac] = {
-            "device_id": device_lookup.get(device_identifier) if device_identifier else None,
+        result[row_key] = {
+            "device_id": device_lookup.get(identifier),
             "entities": entities,
         }
     return result

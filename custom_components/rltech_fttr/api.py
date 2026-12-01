@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import ast
+from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta, tzinfo
@@ -30,6 +31,7 @@ from .models import (
     RltechLanPort,
     RltechOltStatus,
     RltechStation,
+    is_discoverable_onu_serial,
     normalize_last_down_cause,
     normalize_sn,
 )
@@ -208,11 +210,21 @@ def _payload_total(payload: dict[str, Any]) -> int:
 def _normalize_ap_payloads(ap_payloads: Iterable[dict[str, Any]]) -> dict[str, RltechAp]:
     """Normalize AP payload pages into an AP map."""
     aps: dict[str, RltechAp] = {}
+    conflicting_macs: set[str] = set()
     for payload in ap_payloads:
         for row in _payload_rows(payload):
             ap = normalize_ap(row)
-            if ap is not None:
-                aps[ap.mac] = ap
+            if ap is None or ap.mac in conflicting_macs:
+                continue
+            previous = aps.get(ap.mac)
+            if previous is not None and normalize_sn(previous.sn) != normalize_sn(ap.sn):
+                if previous.sn and ap.sn:
+                    conflicting_macs.add(ap.mac)
+                    del aps[ap.mac]
+                    continue
+                if not ap.sn:
+                    continue
+            aps[ap.mac] = ap
     return aps
 
 
@@ -829,9 +841,9 @@ def parse_legacy_onu_mgmt(
     *,
     source_host: str | None = None,
     local_timezone: tzinfo = UTC,
-) -> dict[str, RltechApDetail]:
+) -> dict[str, list[RltechApDetail]]:
     """Parse AP/ONU optical rows from the legacy onu_mgmt.asp page."""
-    rows: dict[str, RltechApDetail] = {}
+    rows: dict[str, list[RltechApDetail]] = defaultdict(list)
     for row in _parse_js_call_args(text, "R"):
         if len(row) != 8:
             continue
@@ -847,7 +859,7 @@ def parse_legacy_onu_mgmt(
                 pon_id = parts[1]
             if len(parts) > 2:
                 onu_id = parts[2]
-        rows[sn] = RltechApDetail(
+        rows[sn].append(RltechApDetail(
             sn=sn,
             pon_sn=sn,
             interface=interface,
@@ -863,8 +875,8 @@ def parse_legacy_onu_mgmt(
             ),
             last_down_cause=normalize_last_down_cause(_none_if_na(row[7])),
             source_host=source_host,
-        )
-    return rows
+        ))
+    return dict(rows)
 
 
 def _legacy_port_number(label: str) -> int:
@@ -946,7 +958,9 @@ def normalize_snapshot(
 
     if ap_details is None and previous is not None:
         ap_details = {
-            mac: detail for mac, detail in previous.ap_details.items() if mac in aps
+            mac: detail for mac, detail in previous.ap_details.items()
+            if mac in aps and mac in previous.aps
+            and normalize_sn(aps[mac].sn) == normalize_sn(previous.aps[mac].sn)
         }
 
     return RltechData(
@@ -964,19 +978,43 @@ def normalize_snapshot(
 
 def _merge_legacy_onu_readings(
     aps: dict[str, RltechAp],
-    details_by_sn: dict[str, RltechApDetail],
+    details_by_sn: dict[str, list[RltechApDetail]],
     previous: RltechData | None,
     *,
     now: datetime,
+    successful_hosts: set[str],
 ) -> dict[str, RltechApDetail]:
-    """Refresh ONU readings for managed AP serials, retaining last good values."""
-    serials = {sn for ap in aps.values() if (sn := normalize_sn(ap.sn)) is not None}
+    """Refresh AP and standalone ONU readings from the configured OLTs."""
+    ap_serials = {normalize_sn(ap.sn) for ap in aps.values()}
     previous_details = previous.onu_by_serial if previous is not None else {}
     readings = {
-        sn: detail for sn, detail in previous_details.items() if sn in serials
+        sn: detail for sn, detail in previous_details.items()
+        if sn in ap_serials or detail.source_host not in successful_hosts
     }
-    for sn in serials & details_by_sn.keys():
-        readings[sn] = replace(details_by_sn[sn], last_update=now)
+    for sn, observations in details_by_sn.items():
+        if sn not in ap_serials and not is_discoverable_onu_serial(sn):
+            continue
+        candidates = {
+            (detail.source_host, detail.interface): detail for detail in observations
+        }
+        online = [
+            detail for detail in candidates.values()
+            if (detail.onu_status or "").casefold() == "online"
+        ]
+        previous_detail = previous_details.get(sn)
+        if len(candidates) == 1 or len(online) == 1:
+            candidate = online[0] if online else next(iter(candidates.values()))
+            if (
+                previous_detail is not None
+                and previous_detail.source_host != candidate.source_host
+                and previous_detail.source_host not in successful_hosts
+                and not online
+            ):
+                # An offline record on another OLT cannot establish a move.
+                continue
+            readings[sn] = replace(candidate, last_update=now)
+        elif previous_detail is not None:
+            readings[sn] = previous_detail
     return readings
 
 
@@ -1479,7 +1517,10 @@ class RltechClient:
         *,
         now: datetime,
         local_timezone: tzinfo = UTC,
-    ) -> tuple[RltechOltStatus, dict[int, RltechLanPort], dict[int, RltechLanPonPort], dict[str, RltechApDetail]]:
+    ) -> tuple[
+        RltechOltStatus, dict[int, RltechLanPort], dict[int, RltechLanPonPort],
+        dict[str, list[RltechApDetail]],
+    ]:
         """Fetch one complete legacy port-80 source."""
         ltime = int(time.time())
         await self.legacy_login(session, base_url, ltime)
@@ -1518,9 +1559,9 @@ class RltechClient:
         ltime: int,
         *,
         local_timezone: tzinfo = UTC,
-    ) -> dict[str, RltechApDetail]:
+    ) -> dict[str, list[RltechApDetail]]:
         """Fetch all legacy ONU pages from one source."""
-        details: dict[str, RltechApDetail] = {}
+        details: dict[str, list[RltechApDetail]] = defaultdict(list)
         for page in range(1, 21):
             html_text = await self.legacy_fetch_html(
                 session,
@@ -1535,7 +1576,8 @@ class RltechClient:
             )
             if not page_details:
                 break
-            details.update(page_details)
+            for sn, observations in page_details.items():
+                details[sn].extend(observations)
         return details
 
     async def _fetch_legacy_snapshot(
@@ -1559,7 +1601,7 @@ class RltechClient:
         olt_status = None
         lan_ports: dict[int, RltechLanPort] = {}
         lanpon_ports: dict[int, RltechLanPonPort] = {}
-        by_sn: dict[str, RltechApDetail] = {}
+        by_sn: dict[str, list[RltechApDetail]] = defaultdict(list)
         sources: dict[str, RltechLegacyOltSource] = {}
         source_error = False
         for index, base_url in enumerate(self.legacy_base_urls):
@@ -1596,8 +1638,10 @@ class RltechClient:
                 lanpon_ports=source_lanpon,
                 last_success=now,
             )
-            by_sn.update(source_onus)
+            for sn, observations in source_onus.items():
+                by_sn[sn].extend(observations)
 
+        successful_hosts = set(sources)
         if source_error and previous is not None:
             olt_status = olt_status or previous.olt_status
             if not lan_ports:
@@ -1607,7 +1651,9 @@ class RltechClient:
             for host, source in previous.legacy_sources.items():
                 sources.setdefault(host, source)
 
-        onu_by_serial = _merge_legacy_onu_readings(aps, by_sn, previous, now=now)
+        onu_by_serial = _merge_legacy_onu_readings(
+            aps, by_sn, previous, now=now, successful_hosts=successful_hosts,
+        )
         return olt_status, lan_ports, lanpon_ports, onu_by_serial, sources
 
     async def fetch_snapshot(

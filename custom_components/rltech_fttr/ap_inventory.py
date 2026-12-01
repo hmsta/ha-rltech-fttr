@@ -1,10 +1,17 @@
-"""Access point inventory serialization for RLTech FTTR."""
+"""Access point and ONU inventory serialization for RLTech FTTR."""
 
 from __future__ import annotations
 
 from typing import Any
 
-from .models import MQTT_AP_HEALTH_KEYS, RltechAp, RltechApDetail, RltechData
+from .models import (
+    MQTT_AP_HEALTH_KEYS,
+    RltechAp,
+    RltechApDetail,
+    RltechData,
+    count_ap_serials,
+    normalize_sn,
+)
 
 
 def _detail_fields(
@@ -70,12 +77,26 @@ def ap_rows(
     data: RltechData | None,
     registry_info: dict[str, dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Return stable, sorted AP rows from coordinator data."""
+    """Return one row per managed AP or standalone ONU."""
     if data is None:
         return []
-    return [
+    counts = count_ap_serials(data.aps.values())
+    rows = [
         ap_to_row(ap, (registry_info or {}).get(ap.mac), data.ap_detail(ap))
         for ap in sorted(
             data.aps.values(), key=lambda item: ((item.alias or "").lower(), item.mac)
         )
+        if (serial := normalize_sn(ap.sn)) is None or counts[serial] == 1
     ]
+    for serial in sorted(data.onu_only_serials()):
+        info = (registry_info or {}).get(serial, {})
+        rows.append({
+            "alias": f"ONU {serial}",
+            "hardware_id": serial,
+            "sn": serial,
+            "online": None,
+            "device_id": info.get("device_id"),
+            "entities": info.get("entities") or {},
+            **_detail_fields(data.onu_by_serial[serial], online=None),
+        })
+    return rows

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections import Counter
+from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 import re
@@ -56,6 +58,15 @@ def normalize_sn(value: object) -> str | None:
     return re.sub(r"[^0-9A-Za-z]", "", str(value)).upper() or None
 
 
+def is_discoverable_onu_serial(serial: str) -> bool:
+    """Exclude missing and placeholder serials from ONU discovery."""
+    return (
+        len(serial) >= 8
+        and serial not in {"UNKNOWN", "UNAVAILABLE", "NOTAVAILABLE"}
+        and any(character != serial[0] for character in serial)
+    )
+
+
 @dataclass(frozen=True)
 class RltechAp:
     """Managed AP inventory row."""
@@ -78,6 +89,11 @@ class RltechAp:
     sn: str | None = None
     dev_sn: str | None = None
     upgrade_flag: str | None = None
+
+
+def count_ap_serials(aps: Iterable[RltechAp]) -> Counter[str]:
+    """Count live AP inventory claims for each normalized serial."""
+    return Counter(serial for ap in aps if (serial := normalize_sn(ap.sn)) is not None)
 
 
 @dataclass(frozen=True)
@@ -260,6 +276,14 @@ class RltechData:
     last_success_80: datetime | None = None
     poll_duration_ms: int | None = None
     onu_by_serial: dict[str, RltechApDetail] = field(default_factory=dict)
+
+    def onu_only_serials(self) -> set[str]:
+        """Return port-80 serials without a matching AP inventory record."""
+        ap_serials = count_ap_serials(self.aps.values())
+        return {
+            serial for serial in self.onu_by_serial
+            if ap_serials[serial] != 1 and is_discoverable_onu_serial(serial)
+        }
 
     def onu_for_ap(self, ap: RltechAp | None) -> RltechApDetail | None:
         """Look up port-80 readings using the AP's serial."""

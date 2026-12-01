@@ -17,8 +17,8 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from .api import RltechError
 from .const import DOMAIN
 from .coordinator import RltechCoordinator
-from .entity import RltechEntity, ap_device_info
-from .identifiers import ap_sensor_object_id, ap_sensor_unique_id
+from .entity import RltechEntity, child_device_info
+from .identifiers import child_entity_object_id, child_entity_unique_id
 from .models import RltechAp
 
 _LOGGER = logging.getLogger(__name__)
@@ -38,11 +38,11 @@ async def async_setup_entry(
         if coordinator.data is None:
             return
         new_entities: list[RltechApRebootButton] = []
-        for mac, ap in coordinator.data.aps.items():
-            if not ap.sn or ap.sn in known_aps:
+        for hardware_id in coordinator.child_identities.managed_aps(coordinator.data.aps):
+            if hardware_id in known_aps:
                 continue
-            known_aps.add(ap.sn)
-            new_entities.append(RltechApRebootButton(entry, coordinator, mac))
+            known_aps.add(hardware_id)
+            new_entities.append(RltechApRebootButton(entry, coordinator, hardware_id))
         if new_entities:
             async_add_entities(new_entities)
 
@@ -61,27 +61,22 @@ class RltechApRebootButton(RltechEntity, ButtonEntity):
         self,
         entry: ConfigEntry,
         coordinator: RltechCoordinator,
-        mac: str,
+        hardware_id: str,
     ) -> None:
         super().__init__(entry, coordinator)
-        self._mac = mac
-        ap = self._ap
-        unique_id = ap_sensor_unique_id(entry.entry_id, ap, "reboot")
-        if unique_id is None:
-            raise ValueError(f"AP {mac} has no SN")
-        self._attr_unique_id = unique_id
-        object_id = ap_sensor_object_id(ap, "reboot")
-        if object_id is None:
-            raise ValueError(f"AP {mac} has no SN")
-        self.entity_id = f"button.{object_id}"
+        self._hardware_id = hardware_id
+        self._attr_unique_id = child_entity_unique_id(entry.entry_id, hardware_id, "reboot")
+        self.entity_id = f"button.{child_entity_object_id(hardware_id, 'reboot')}"
         self._reboot_lock = asyncio.Lock()
         self._last_reboot_request: float | None = None
 
     @property
     def available(self) -> bool:
+        ap = self._ap
         return (
             super().available
-            and self.coordinator.ap_direct_action_unavailable_reason(self._mac) is None
+            and ap is not None
+            and self.coordinator.ap_direct_action_unavailable_reason(ap.mac) is None
         )
 
     @property
@@ -92,9 +87,10 @@ class RltechApRebootButton(RltechEntity, ButtonEntity):
             if self.coordinator.data is not None
             else None
         )
-        return ap_device_info(
+        return child_device_info(
+            self.coordinator.hass,
             self.config_entry,
-            self._mac,
+            self._hardware_id,
             ap,
             source_host=detail.source_host if detail else None,
         )
@@ -111,15 +107,13 @@ class RltechApRebootButton(RltechEntity, ButtonEntity):
             raise HomeAssistantError("AP reboot was already requested recently")
         session = async_get_clientsession(self.coordinator.hass)
         async with self._reboot_lock:
-            if (
-                reason := self.coordinator.ap_direct_action_unavailable_reason(
-                    self._mac
-                )
-            ) is not None:
-                raise HomeAssistantError(reason)
             ap = self._ap
             if ap is None:
-                raise HomeAssistantError("AP is not available")
+                raise HomeAssistantError("AP has no unambiguous inventory record")
+            if (
+                reason := self.coordinator.ap_direct_action_unavailable_reason(ap.mac)
+            ) is not None:
+                raise HomeAssistantError(reason)
             try:
                 await self.coordinator.client.reboot_ap(session, ap)
             except RltechError as err:
@@ -133,4 +127,6 @@ class RltechApRebootButton(RltechEntity, ButtonEntity):
     def _ap(self) -> RltechAp | None:
         if self.coordinator.data is None:
             return None
-        return self.coordinator.data.aps.get(self._mac)
+        return self.coordinator.child_identities.managed_aps(
+            self.coordinator.data.aps
+        ).get(self._hardware_id)
