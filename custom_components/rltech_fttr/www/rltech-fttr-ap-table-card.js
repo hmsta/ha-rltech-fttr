@@ -715,10 +715,16 @@ class RltechFttrApTableCard extends HTMLElement {
           font-size: 12px;
           line-height: 1;
           padding: 4px 8px;
+          white-space: nowrap;
         }
         .online {
           background: rgba(36, 161, 72, 0.14);
           color: #1a7f37;
+        }
+        .link-up {
+          background: rgba(31, 111, 235, 0.14);
+          color: #1a56a3;
+          color: color-mix(in srgb, #287adb 65%, var(--primary-text-color, #172026));
         }
         .offline {
           background: rgba(207, 34, 46, 0.12);
@@ -1232,10 +1238,13 @@ class RltechFttrApTableCard extends HTMLElement {
   }
 
   _stateCell(row) {
-    const online = row.online === true;
-    const label = online ? "Online" : "Offline";
-    const cls = online ? "online" : "offline";
-    return `<span class="state ${cls}">${label}</span>`;
+    if (row.online === true) {
+      return '<span class="state online">Online</span>';
+    }
+    if (String(row.onu_status ?? "").trim().toLowerCase() === "online") {
+      return '<span class="state link-up">Link up</span>';
+    }
+    return '<span class="state offline">Offline</span>';
   }
 
   _uplinkLabel(row) {
