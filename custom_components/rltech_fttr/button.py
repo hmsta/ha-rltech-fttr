@@ -88,7 +88,7 @@ class RltechApRebootButton(RltechEntity, ButtonEntity):
     def device_info(self):
         ap = self._ap
         detail = (
-            self.coordinator.data.ap_details.get(self._mac)
+            self.coordinator.data.onu_for_ap(ap)
             if self.coordinator.data is not None
             else None
         )

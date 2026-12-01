@@ -31,6 +31,7 @@ from .models import (
     RltechOltStatus,
     RltechStation,
     normalize_last_down_cause,
+    normalize_sn,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -680,15 +681,6 @@ def parse_lanpon_ports(text: str) -> dict[int, RltechLanPonPort]:
     return ports
 
 
-def normalize_sn(value: Any) -> str | None:
-    """Normalize RLTech AP/ONU serials for joining across Web UIs."""
-    text = _text(value)
-    if text is None:
-        return None
-    clean = re.sub(r"[^0-9A-Za-z]", "", text).upper()
-    return clean or None
-
-
 def _parse_js_call_args(text: str, function_name: str) -> list[tuple[Any, ...]]:
     """Parse simple JavaScript function call argument lists."""
     rows: list[tuple[Any, ...]] = []
@@ -970,51 +962,22 @@ def normalize_snapshot(
     )
 
 
-def _join_legacy_ap_details(
+def _merge_legacy_onu_readings(
     aps: dict[str, RltechAp],
     details_by_sn: dict[str, RltechApDetail],
     previous: RltechData | None,
     *,
     now: datetime,
 ) -> dict[str, RltechApDetail]:
-    """Join legacy ONU rows to managed APs by AP serial."""
-    previous_details = previous.ap_details if previous is not None else {}
-    joined = {
-        mac: detail
-        for mac, detail in previous_details.items()
-        if mac in aps
+    """Refresh ONU readings for managed AP serials, retaining last good values."""
+    serials = {sn for ap in aps.values() if (sn := normalize_sn(ap.sn)) is not None}
+    previous_details = previous.onu_by_serial if previous is not None else {}
+    readings = {
+        sn: detail for sn, detail in previous_details.items() if sn in serials
     }
-    for mac, ap in aps.items():
-        sn = normalize_sn(ap.sn)
-        if sn is None:
-            continue
-        detail = details_by_sn.get(sn)
-        if detail is None:
-            continue
-        old = previous_details.get(mac)
-        joined[mac] = replace(
-            detail,
-            mac=mac,
-            ip=ap.ip,
-            model=ap.model,
-            version=ap.version,
-            online=ap.online,
-            profile=ap.profile,
-            alias=ap.alias,
-            sn=ap.sn,
-            dev_sn=ap.dev_sn,
-            uplink=ap.uplink,
-            uplink_port=ap.uplink_port,
-            assoc_count=ap.assoc_count,
-            last_update=now,
-            sys_duration=old.sys_duration if old else detail.sys_duration,
-            last_boot=old.last_boot if old else detail.last_boot,
-            cpu_usage=old.cpu_usage if old else detail.cpu_usage,
-            cpu_temperature=old.cpu_temperature if old else detail.cpu_temperature,
-            memory_usage=old.memory_usage if old else detail.memory_usage,
-            flash_usage=old.flash_usage if old else detail.flash_usage,
-        )
-    return joined
+    for sn in serials & details_by_sn.keys():
+        readings[sn] = replace(details_by_sn[sn], last_update=now)
+    return readings
 
 
 class RltechClient:
@@ -1644,8 +1607,8 @@ class RltechClient:
             for host, source in previous.legacy_sources.items():
                 sources.setdefault(host, source)
 
-        ap_details = _join_legacy_ap_details(aps, by_sn, previous, now=now)
-        return olt_status, lan_ports, lanpon_ports, ap_details, sources
+        onu_by_serial = _merge_legacy_onu_readings(aps, by_sn, previous, now=now)
+        return olt_status, lan_ports, lanpon_ports, onu_by_serial, sources
 
     async def fetch_snapshot(
         self,
@@ -1714,10 +1677,10 @@ class RltechClient:
             olt_status = None
             lan_ports: dict[int, RltechLanPort] = {}
             lanpon_ports: dict[int, RltechLanPonPort] = {}
-            ap_details: dict[str, RltechApDetail] = {}
+            onu_by_serial: dict[str, RltechApDetail] = {}
             legacy_sources: dict[str, RltechLegacyOltSource] = {}
             if include_hardware_status:
-                olt_status, lan_ports, lanpon_ports, ap_details, legacy_sources = (
+                olt_status, lan_ports, lanpon_ports, onu_by_serial, legacy_sources = (
                     await self._fetch_legacy_snapshot(
                         session,
                         aps,
@@ -1755,7 +1718,7 @@ class RltechClient:
                     now=now,
                     station_retention=station_retention if include_station_inventory else 0,
                     poll_duration_ms=int((time.monotonic() - started) * 1000),
-                    ap_details=ap_details,
+                    ap_details=None if include_hardware_status else {},
                 )
                 if not primary_attempted:
                     data = replace(
@@ -1775,7 +1738,6 @@ class RltechClient:
             elif include_hardware_status and any_legacy_success:
                 data = RltechData(
                     aps={},
-                    ap_details=ap_details,
                     stations={},
                     last_success_80=now if primary_legacy_success else None,
                     poll_duration_ms=int((time.monotonic() - started) * 1000),
@@ -1800,5 +1762,5 @@ class RltechClient:
                     if previous is not None
                     else data.last_success_80
                 ),
-                ap_details=ap_details or data.ap_details,
+                onu_by_serial=onu_by_serial,
             )

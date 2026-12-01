@@ -292,15 +292,6 @@ AP_DETAIL_SENSORS = (
     ),
 )
 
-MQTT_AP_DETAIL_KEYS = {
-    "cpu_usage",
-    "cpu_temperature",
-    "memory_usage",
-    "flash_usage",
-    "last_boot",
-}
-
-
 @dataclass(frozen=True, kw_only=True)
 class LanPortSensorDescription(SensorEntityDescription):
     """Description for a LAN Ethernet port sensor."""
@@ -460,7 +451,7 @@ async def async_setup_entry(
         description
         for description in AP_DETAIL_SENSORS
         if hardware_status_enabled
-        or (mqtt_enabled and description.key in MQTT_AP_DETAIL_KEYS)
+        or (mqtt_enabled and description.key in MQTT_AP_HEALTH_KEYS)
     )
     if hardware_status_enabled:
         entities.extend(
@@ -573,7 +564,7 @@ async def async_setup_entry(
         ap_source_hosts = {
             ap.sn: detail.source_host
             for ap in aps_with_sn
-            if (detail := coordinator.data.ap_details.get(ap.mac)) is not None
+            if (detail := coordinator.data.onu_for_ap(ap)) is not None
             and detail.source_host
             and ap.sn
         }
@@ -860,7 +851,7 @@ class RltechApSensor(RltechEntity, SensorEntity):
     def device_info(self):
         ap = self._ap
         detail = (
-            self.coordinator.data.ap_details.get(self._mac)
+            self.coordinator.data.onu_for_ap(ap)
             if self.coordinator.data is not None
             else None
         )
@@ -931,7 +922,11 @@ class RltechApDetailSensor(RltechEntity, SensorEntity):
     @property
     def device_info(self):
         ap = self._ap
-        detail = self._detail
+        detail = (
+            self.coordinator.data.onu_for_ap(ap)
+            if self.coordinator.data is not None
+            else None
+        )
         return ap_device_info(
             self.config_entry,
             self._mac,
@@ -947,9 +942,12 @@ class RltechApDetailSensor(RltechEntity, SensorEntity):
 
     @property
     def _detail(self) -> RltechApDetail | None:
-        if self.coordinator.data is None:
+        data = self.coordinator.data
+        if data is None:
             return None
-        return self.coordinator.data.ap_details.get(self._mac)
+        if self.entity_description.key in MQTT_AP_HEALTH_KEYS:
+            return data.ap_details.get(self._mac)
+        return data.onu_for_ap(self._ap)
 
 
 class RltechLanPortSensor(RltechEntity, SensorEntity):

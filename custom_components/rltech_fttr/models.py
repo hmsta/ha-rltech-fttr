@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
+import re
 
 
 MQTT_AP_HEALTH_KEYS = frozenset(
@@ -46,6 +47,13 @@ def normalize_last_down_cause(value: object) -> str | None:
         return None
     key = text.lower().replace("-", "_").replace(" ", "_")
     return _LAST_DOWN_CAUSE_MAP.get(key, "unknown" if key.isdigit() else key)
+
+
+def normalize_sn(value: object) -> str | None:
+    """Normalize RLTech AP/ONU serials for matching across Web UIs."""
+    if value is None:
+        return None
+    return re.sub(r"[^0-9A-Za-z]", "", str(value)).upper() or None
 
 
 @dataclass(frozen=True)
@@ -251,3 +259,24 @@ class RltechData:
     last_success_8080: datetime | None = None
     last_success_80: datetime | None = None
     poll_duration_ms: int | None = None
+    onu_by_serial: dict[str, RltechApDetail] = field(default_factory=dict)
+
+    def onu_for_ap(self, ap: RltechAp | None) -> RltechApDetail | None:
+        """Look up port-80 readings using the AP's serial."""
+        if ap is None or (serial := normalize_sn(ap.sn)) is None:
+            return None
+        return self.onu_by_serial.get(serial)
+
+    def ap_detail(self, ap: RltechAp) -> RltechApDetail | None:
+        """Combine the ONU readings and AP health for inventory consumers."""
+        onu = self.onu_for_ap(ap)
+        health = self.ap_details.get(ap.mac)
+        if onu is None:
+            return health
+        if health is None:
+            return onu
+        return replace(
+            onu,
+            sys_duration=health.sys_duration,
+            **{key: getattr(health, key) for key in MQTT_AP_HEALTH_KEYS},
+        )

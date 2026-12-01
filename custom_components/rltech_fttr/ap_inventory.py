@@ -74,7 +74,7 @@ def ap_rows(
     if data is None:
         return []
     return [
-        ap_to_row(ap, (registry_info or {}).get(ap.mac), data.ap_details.get(ap.mac))
+        ap_to_row(ap, (registry_info or {}).get(ap.mac), data.ap_detail(ap))
         for ap in sorted(
             data.aps.values(), key=lambda item: ((item.alias or "").lower(), item.mac)
         )

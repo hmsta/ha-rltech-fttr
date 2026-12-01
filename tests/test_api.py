@@ -1095,18 +1095,23 @@ def test_mqtt_ap_offline_does_not_replace_inventory_metadata() -> None:
 
 def test_mqtt_ap_offline_clears_mqtt_health_but_keeps_port80_data() -> None:
     mac = "44:95:3B:B8:DC:D0"
+    sn = "RLGM3BB8DCD0"
     data = models.RltechData(
-        aps={mac: models.RltechAp(mac=mac, sn="RLGM3BB8DCD0", online=True)},
+        aps={mac: models.RltechAp(mac=mac, sn=sn, online=True)},
         ap_details={
             mac: models.RltechApDetail(
                 mac=mac,
-                optical_rx_power=-15.4,
-                optical_tx_power=-1.8,
                 cpu_usage=8,
                 cpu_temperature=65,
                 memory_usage=30,
                 flash_usage=86,
                 last_boot=datetime(2026, 8, 21, 10, 0, tzinfo=UTC),
+            )
+        },
+        onu_by_serial={
+            sn: models.RltechApDetail(
+                optical_rx_power=-15.4,
+                optical_tx_power=-1.8,
                 last_down_cause="dying_gasp",
                 reg_off_time=datetime(2026, 8, 21, 11, 0, tzinfo=UTC),
                 source_host="172.20.11.2",
@@ -1118,9 +1123,10 @@ def test_mqtt_ap_offline_clears_mqtt_health_but_keeps_port80_data() -> None:
         data,
         mqtt.MqttApStatusUpdate(online=False, mac=mac, sn=None),
     )
-    detail = merged.ap_details[mac]
+    detail = merged.ap_detail(merged.aps[mac])
 
     assert merged.aps[mac].online is False
+    assert merged.onu_by_serial is data.onu_by_serial
     for key in models.MQTT_AP_HEALTH_KEYS:
         assert getattr(detail, key) is None
     assert detail.optical_rx_power == -15.4
@@ -1265,9 +1271,8 @@ def test_mqtt_live_overlay_preserves_ap_health_without_overwriting_optics() -> N
     ap = models.RltechAp(mac=mac, sn="RLGM3BB8DCD0", assoc_count=1)
     fresh = models.RltechData(
         aps={mac: ap},
-        ap_details={
-            mac: models.RltechApDetail(
-                mac=mac,
+        onu_by_serial={
+            ap.sn: models.RltechApDetail(
                 optical_tx_power=-1.79,
                 optical_rx_power=-15.46,
                 last_update=now,
@@ -1291,9 +1296,10 @@ def test_mqtt_live_overlay_preserves_ap_health_without_overwriting_optics() -> N
     )
 
     merged = mqtt.preserve_live_overlay(current, fresh)
-    detail = merged.ap_details[mac]
+    detail = merged.ap_detail(merged.aps[mac])
 
     assert merged.aps[mac].assoc_count == 12
+    assert merged.onu_by_serial is fresh.onu_by_serial
     assert detail.optical_tx_power == -1.79
     assert detail.optical_rx_power == -15.46
     assert detail.cpu_usage == 8
@@ -1425,13 +1431,13 @@ def test_mqtt_live_overlay_does_not_preserve_unrelated_ap_field() -> None:
 
 def test_offline_ap_mqtt_health_clears_without_removing_port80_optics() -> None:
     mac = "44:95:3B:B8:DC:D0"
+    sn = "RLGM3BB8DCD0"
     data = models.RltechData(
-        aps={mac: models.RltechAp(mac=mac, online=False)},
-        ap_details={
-            mac: models.RltechApDetail(
-                mac=mac,
+        aps={mac: models.RltechAp(mac=mac, sn=sn, online=False)},
+        ap_details={mac: models.RltechApDetail(mac=mac, cpu_usage=8)},
+        onu_by_serial={
+            sn: models.RltechApDetail(
                 optical_rx_power=-15.4,
-                cpu_usage=8,
                 last_down_cause="pon_los",
             )
         },
@@ -1439,9 +1445,9 @@ def test_offline_ap_mqtt_health_clears_without_removing_port80_optics() -> None:
 
     normalized = mqtt.clear_offline_ap_mqtt_health(data)
 
-    assert normalized.ap_details[mac].optical_rx_power == -15.4
+    assert normalized.onu_by_serial[sn].optical_rx_power == -15.4
     assert normalized.ap_details[mac].cpu_usage is None
-    assert normalized.ap_details[mac].last_down_cause == "pon_los"
+    assert normalized.onu_by_serial[sn].last_down_cause == "pon_los"
 
 
 def test_mqtt_packet_reader_handles_publish_ping_and_disconnect() -> None:
@@ -1848,12 +1854,12 @@ def test_offline_ap_row_hides_mqtt_health_but_shows_port80_connectivity() -> Non
     assert row["source_host"] == "172.20.11.1"
 
 
-def test_legacy_onu_details_join_to_aps_by_serial() -> None:
+def test_legacy_onu_details_are_stored_by_normalized_ap_serial() -> None:
     now = datetime(2026, 8, 21, 10, 0, 0, tzinfo=UTC)
     last_boot = datetime(2026, 8, 21, 8, 0, 0, tzinfo=UTC)
     ap = models.RltechAp(
         mac="44:95:3B:B8:DC:E0",
-        sn="RLGM3BB8DCE0",
+        sn="rlgm-3bb8dce0",
         alias="House11_Office",
         online=False,
     )
@@ -1881,21 +1887,35 @@ def test_legacy_onu_details_join_to_aps_by_serial() -> None:
         },
     )
 
-    joined = api._join_legacy_ap_details({ap.mac: ap}, details, previous, now=now)
+    onu_by_serial = api._merge_legacy_onu_readings(
+        {ap.mac: ap}, details, previous, now=now,
+    )
+    data = replace(previous, onu_by_serial=onu_by_serial)
 
-    assert joined[ap.mac].sn == "RLGM3BB8DCE0"
-    assert joined[ap.mac].mac == ap.mac
-    assert joined[ap.mac].alias == "House11_Office"
-    assert joined[ap.mac].online is False
-    assert joined[ap.mac].onu_status == "online"
-    assert joined[ap.mac].optical_rx_power == -15.46
-    assert joined[ap.mac].last_update == now
-    assert joined[ap.mac].sys_duration == 7200
-    assert joined[ap.mac].last_boot == last_boot
-    assert joined[ap.mac].cpu_usage == 8
-    assert joined[ap.mac].cpu_temperature == 66
-    assert joined[ap.mac].memory_usage == 30
-    assert joined[ap.mac].flash_usage == 86
+    assert set(onu_by_serial) == {"RLGM3BB8DCE0"}
+    onu = data.onu_for_ap(ap)
+    assert onu is onu_by_serial["RLGM3BB8DCE0"]
+    assert onu.mac is None
+    assert onu.onu_status == "online"
+    assert onu.optical_rx_power == -15.46
+    assert onu.last_update == now
+    assert onu.cpu_usage is None
+    detail = data.ap_detail(ap)
+    assert detail.optical_rx_power == -15.46
+    assert detail.sys_duration == 7200
+    assert detail.last_boot == last_boot
+    assert detail.cpu_usage == 8
+    assert detail.cpu_temperature == 66
+    assert detail.memory_usage == 30
+    assert detail.flash_usage == 86
+    [row] = ap_inventory.ap_rows(data)
+    assert row["alias"] == "House11_Office"
+    assert row["online"] is False
+    assert row["onu_status"] == "online"
+    assert row["optical_rx_power"] == -15.46
+    assert row["cpu_usage"] is None
+    assert data.onu_for_ap(replace(ap, mac="44:95:3B:B8:DC:E1")) is onu
+    assert data.onu_for_ap(replace(ap, sn="RLGM3BB8FFFF")) is None
 
 
 def test_normalize_snapshot_preserves_ap_details_when_no_details_polled() -> None:
@@ -2691,8 +2711,9 @@ def test_fetch_snapshot_keeps_legacy_details_when_only_port80_fails() -> None:
     async def run() -> None:
         previous_time = datetime(2026, 8, 30, 11, 1, tzinfo=UTC)
         mac = "44:95:3B:B8:DC:E0"
+        sn = "RLGM3BB8DCE0"
         previous_detail = models.RltechApDetail(
-            mac=mac,
+            sn=sn,
             optical_rx_power=-15.4,
             optical_tx_power=-1.8,
             source_host="olt",
@@ -2704,8 +2725,8 @@ def test_fetch_snapshot_keeps_legacy_details_when_only_port80_fails() -> None:
             last_success=previous_time,
         )
         previous = models.RltechData(
-            aps={mac: models.RltechAp(mac=mac, sn="RLGM3BB8DCE0")},
-            ap_details={mac: previous_detail},
+            aps={mac: models.RltechAp(mac=mac, sn=sn)},
+            onu_by_serial={sn: previous_detail},
             legacy_sources={"olt": previous_source},
             last_success_80=previous_time,
         )
@@ -2758,11 +2779,98 @@ def test_fetch_snapshot_keeps_legacy_details_when_only_port80_fails() -> None:
 
         assert data.aps[mac].alias == "Updated alias"
         assert data.aps[mac].online is True
-        assert data.ap_details[mac] == previous_detail
+        assert data.onu_for_ap(data.aps[mac]) == previous_detail
+        assert not data.ap_details
         assert data.legacy_sources["olt"] == previous_source
         assert data.last_success_80 == previous_time
 
     asyncio.run(run())
+
+
+async def _replay_serial_onu_poll_failures():
+    """Poll 50 existing APs, then fail each interface independently."""
+    ap_rows = [
+        {
+            "Mac": f"44953BB8E0{i:02X}",
+            "SN": f"RLGM3BB8E0{i:02X}" if i % 2 else f"rlgm-3bb8e0{i:02x}",
+            "Status": "1",
+            "Alias": f"AP {i}",
+        }
+        for i in range(50)
+    ]
+
+    class ReplayClient(api.RltechClient):
+        fail_8080 = False
+        fail_80 = False
+        optical_rx = -15.0
+
+        async def login(self, session):
+            if self.fail_8080:
+                raise api.AccountBusyError("fixture: port 8080 busy")
+
+        async def logout(self, session):
+            pass
+
+        async def fetch_ap_page(self, session, *, page, page_size):
+            return payload(ap_rows)
+
+        async def _fetch_legacy_source(self, session, base_url, **kwargs):
+            if self.fail_80:
+                raise api.LegacyAuthenticationError("fixture: port 80 login failed")
+            host = base_url.removeprefix("http://")
+            html = "\n".join(
+                f'R("0/1/{i}","RLGM-3BB8E0{i:02X}","",'
+                f'"-1.8/{self.optical_rx}","online","17","","0");'
+                for i in range(0 if host == "olt" else 1, 51, 2)
+            )
+            readings = api.parse_legacy_onu_mgmt(html, source_host=host)
+            return models.RltechOltStatus(), {}, {}, readings
+
+    client = ReplayClient(
+        "http://olt:8080", "u", "p", legacy_base_urls=["http://olt", "http://slave"],
+    )
+    healthy = await client.fetch_snapshot(None, include_station_inventory=False)
+    client.fail_8080 = True
+    client.optical_rx = -18.0
+    failed_8080 = await client.fetch_snapshot(
+        None, previous=healthy, include_station_inventory=False,
+    )
+    client.fail_8080 = False
+    client.fail_80 = True
+    ap_rows[0]["Alias"] = "Updated alias"
+    failed_80 = await client.fetch_snapshot(
+        None, previous=failed_8080, include_station_inventory=False,
+    )
+    return healthy, failed_8080, failed_80
+
+
+def test_serial_onu_readings_keep_existing_ap_entity_ids_across_poll_failures() -> None:
+    healthy, failed_8080, failed_80 = asyncio.run(_replay_serial_onu_poll_failures())
+
+    for data, optical_rx in ((healthy, -15.0), (failed_8080, -18.0), (failed_80, -18.0)):
+        assert len(data.aps) == len(data.onu_by_serial) == 50
+        assert "RLGM3BB8E032" not in data.onu_by_serial  # Unmatched port-80 row.
+        assert not data.ap_details
+        rows = {row["mac"]: row for row in ap_inventory.ap_rows(data)}
+        for mac, ap in data.aps.items():
+            expected_serial = healthy.aps[mac].sn
+            for sensor in identifiers.AP_SENSOR_KEYS:
+                assert identifiers.ap_sensor_unique_id("entry", ap, sensor) == (
+                    f"entry_ap_{expected_serial}_{sensor}"
+                )
+                assert identifiers.ap_sensor_object_id(ap, sensor) == (
+                    identifiers.ap_sensor_object_id(healthy.aps[mac], sensor)
+                )
+            assert rows[mac]["optical_rx_power"] == optical_rx
+            assert rows[mac]["optical_tx_power"] == -1.8
+            source_host = "slave" if int(mac[-2:], 16) % 2 else "olt"
+            assert rows[mac]["source_host"] == source_host
+            assert rows[mac]["onu_status"] == "online"
+
+    assert failed_8080.last_success_8080 == healthy.last_success_8080
+    assert failed_80.last_success_80 == failed_8080.last_success_80
+    assert failed_80.onu_by_serial == failed_8080.onu_by_serial
+    assert failed_80.aps["44:95:3B:B8:E0:00"].alias == "Updated alias"
 
 
 def test_fetch_snapshot_total_failure_does_not_mutate_previous_data() -> None:

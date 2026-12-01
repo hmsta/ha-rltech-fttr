@@ -76,20 +76,25 @@ async def async_get_config_entry_diagnostics(
             dhcp_summary = dhcp_match_summary(hass, data.stations.values())
         except Exception as err:  # pragma: no cover - defensive around HA internals
             dhcp_summary = {"error": str(err)}
+        ap_details = {
+            ap.mac: detail
+            for ap in data.aps.values()
+            if (detail := data.ap_detail(ap)) is not None
+        }
         summary = {
             "ap_count": len(data.aps),
-            "ap_detail_count": len(data.ap_details),
+            "ap_detail_count": len(ap_details),
             "ap_missing_detail_count": sum(
-                1 for mac in data.aps if mac not in data.ap_details
+                1 for mac in data.aps if mac not in ap_details
             ),
             "ap_detail_missing_optical_count": sum(
                 1
-                for mac, ap in data.aps.items()
+                for ap in data.aps.values()
                 if ap.online is True
                 and (
-                    data.ap_details.get(mac) is None
-                    or data.ap_details[mac].optical_rx_power is None
-                    or data.ap_details[mac].optical_tx_power is None
+                    (onu := data.onu_for_ap(ap)) is None
+                    or onu.optical_rx_power is None
+                    or onu.optical_tx_power is None
                 )
             ),
             "online_ap_count": sum(1 for ap in data.aps.values() if ap.online),
@@ -157,7 +162,7 @@ async def async_get_config_entry_diagnostics(
             "ap_detail_fields": sorted(
                 {
                     key
-                    for detail in data.ap_details.values()
+                    for detail in ap_details.values()
                     for key, value in vars(detail).items()
                     if value is not None
                     and key
