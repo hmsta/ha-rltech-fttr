@@ -2919,6 +2919,60 @@ def test_station_fetch_failure_keeps_fresh_ap_inventory_and_previous_stations() 
     assert data.last_success_8080 > previous.last_success_8080
 
 
+def test_malformed_station_row_does_not_block_ap_or_port_80_updates() -> None:
+    mac = "44:95:3B:B8:DC:D0"
+    sn = "RLGM3BB8DCD0"
+    station_mac = "7C:45:D0:4C:18:40"
+    previous_time = datetime.now(UTC) - timedelta(minutes=1)
+    previous = models.RltechData(
+        aps={mac: models.RltechAp(mac=mac, sn=sn, alias="Old alias")},
+        stations={
+            station_mac: models.RltechStation(
+                mac=station_mac, reported_online=True, home=True, last_seen=previous_time,
+            ),
+        },
+        olt_status=models.RltechOltStatus(cpu_usage=3),
+        onu_by_serial={
+            sn: models.RltechApDetail(optical_rx_power=-18.0, source_host="olt"),
+        },
+        last_success_8080=previous_time,
+        last_success_80=previous_time,
+    )
+    client = api.RltechClient(
+        "http://olt:8080", "user", "password", legacy_base_urls=["http://olt"],
+    )
+    ap_rows = [{"Mac": mac, "SN": sn, "Alias": "House53", "Status": "1"}]
+    station_rows = [{"Mac": station_mac}, None]
+    session = FakeSession([
+        FakeResponse(200, json.dumps({
+            "Logged": "0", "Privilege": "1", "Active": "1", "ecntToken": "tok",
+        })),
+        FakeResponse(200, html_payload("AP_manage", payload(ap_rows))),
+        FakeResponse(200, html_payload("STA_manage", payload(station_rows))),
+        FakeResponse(200, ""),  # 8080 logout
+        FakeResponse(200, ""),  # Port 80 login
+        FakeResponse(
+            200, "X('RH8002GR','V5.0.1','','','','','','44:95:3B:B9:D3:F0',"
+            "'19 Days','8','20','RL2024092600019');",
+        ),
+        FakeResponse(200, ""),  # LAN status
+        FakeResponse(200, ""),  # LANPON status
+        FakeResponse(200, 'R("0/1/2","RLGM-3BB8DCD0","","-1.8/-15.4","online","17","","0");'),
+        FakeResponse(200, ""),  # End of ONU pages
+        FakeResponse(200, ""),  # Port 80 logout
+    ])
+
+    data = asyncio.run(client.fetch_snapshot(session, previous=previous))
+
+    assert data.aps[mac].alias == "House53"
+    assert data.aps[mac].online is True
+    assert data.stations == previous.stations
+    assert data.olt_status.cpu_usage == 8
+    assert data.onu_by_serial[sn].optical_rx_power == -15.4
+    assert data.last_success_8080 > previous_time
+    assert data.last_success_80 > previous_time
+
+
 def test_fetch_snapshot_uses_legacy_status_when_8080_authentication_fails() -> None:
     async def run() -> None:
         previous_time = datetime(2026, 8, 30, 11, 1, tzinfo=UTC)

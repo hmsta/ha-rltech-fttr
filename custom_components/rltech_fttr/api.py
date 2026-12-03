@@ -1218,7 +1218,12 @@ class RltechClient:
                 raise SessionExpired("station request redirected")
             if response.status != 200:
                 raise UnexpectedResponse(f"station HTTP status {response.status}")
-        return extract_embedded_json(text, "STA_manage")
+        payload = extract_embedded_json(text, "STA_manage")
+        if not isinstance(payload, dict):
+            raise UnexpectedResponse("station response is not an object")
+        if any(not isinstance(row, dict) for row in _payload_rows(payload)):
+            raise UnexpectedResponse("station list contains a non-object row")
+        return payload
 
     async def fetch_ap_page(
         self,
