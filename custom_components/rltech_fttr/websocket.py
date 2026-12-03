@@ -405,11 +405,11 @@ def _ap_registry_info(
         for entry in er.async_entries_for_config_entry(entity_registry, entry_id)
         if entry.domain == "sensor" and entry.platform == DOMAIN and entry.unique_id
     }
-    device_lookup: dict[str, str] = {}
+    device_lookup = {}
     for device in dr.async_entries_for_config_entry(device_registry, entry_id):
         for domain, identifier in device.identifiers:
             if domain == DOMAIN:
-                device_lookup[identifier] = device.id
+                device_lookup[identifier] = device
 
     result: dict[str, dict[str, object]] = {}
     hardware_ids = {
@@ -430,8 +430,13 @@ def _ap_registry_info(
             entity_id = entity_lookup.get(unique_id)
             if entity_id:
                 entities[key] = entity_id
+        device = device_lookup.get(identifier)
         result[row_key] = {
-            "device_id": device_lookup.get(identifier),
+            "device_id": device.id if device is not None else None,
             "entities": entities,
         }
+        if device is not None and "online" in entities:
+            result[row_key]["saved_ap_label"] = (
+                device.name_by_user or (device.name or "").removeprefix("RLTech AP ")
+            )
     return result

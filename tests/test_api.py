@@ -1961,12 +1961,33 @@ def test_onu_row_becomes_ap_row_when_inventory_catches_up() -> None:
     assert first.last_success_8080 is None
     [standalone] = ap_inventory.ap_rows(first)
     [managed] = ap_inventory.ap_rows(second)
+    assert standalone["alias"] == "ONU RLGM3BB8DCD0"
     assert standalone["online"] is None
+    assert managed["alias"] == "Promoted AP"
     assert managed["online"] is True
     assert standalone["onu_status"] == managed["onu_status"] == "online"
     assert standalone["optical_rx_power"] == managed["optical_rx_power"] == -15.4
     assert standalone["source_host"] == managed["source_host"] == "slave"
     assert not second.onu_only_serials()
+
+
+def test_known_ap_row_uses_saved_label_until_inventory_catches_up() -> None:
+    first, second = asyncio.run(_replay_onu_then_ap())
+    registry_info = {
+        "device_id": "original-device",
+        "saved_ap_label": "House53",
+        "entities": {"optical_rx_power": "sensor.original_rx"},
+    }
+    [pending] = ap_inventory.ap_rows(first, {"RLGM3BB8DCD0": registry_info})
+    [live] = ap_inventory.ap_rows(second, {"44:95:3B:B8:DC:D0": registry_info})
+
+    assert pending["alias"] == "House53"
+    assert pending["onu_status"] == "online"
+    assert pending["online"] is None
+    assert pending.get("ip") is None
+    assert live["alias"] == "Promoted AP"
+    assert pending["device_id"] == live["device_id"] == "original-device"
+    assert pending["entities"] == live["entities"] == registry_info["entities"]
 
 
 def test_normalize_snapshot_preserves_ap_details() -> None:
@@ -2784,6 +2805,48 @@ def test_fetch_snapshot_uses_legacy_status_when_8080_is_busy() -> None:
         assert any("/runinfo.asp" in call[1] for call in session.calls)
 
     asyncio.run(run())
+
+
+def test_station_fetch_failure_keeps_fresh_ap_inventory_and_previous_stations() -> None:
+    mac = "44:95:3B:B8:DC:D0"
+    sn = "RLGM3BB8DCD0"
+
+    class StationFailureClient(api.RltechClient):
+        logged_out = False
+
+        async def login(self, session):
+            pass
+
+        async def logout(self, session):
+            self.logged_out = True
+
+        async def fetch_ap_page(self, session, *, page, page_size):
+            return payload([{"Mac": mac, "SN": sn, "Alias": "House53", "Status": "1"}])
+
+        async def fetch_station_page(self, session, *, page, page_size):
+            raise TimeoutError("fixture: station request timed out")
+
+    client = StationFailureClient("http://olt:8080", "user", "password")
+    first = asyncio.run(client.fetch_snapshot(None, include_hardware_status=False))
+    assert first.aps[mac].alias == "House53"
+    assert first.stations == {}
+    assert first.last_success_8080 is not None
+    assert client.logged_out
+
+    station_mac = "7C:45:D0:4C:18:40"
+    previous = models.RltechData(
+        stations={station_mac: models.RltechStation(
+            mac=station_mac, reported_online=True, home=True,
+            last_seen=first.last_success_8080,
+        )},
+        last_success_8080=first.last_success_8080 - timedelta(minutes=1),
+    )
+    data = asyncio.run(client.fetch_snapshot(
+        None, previous=previous, include_hardware_status=False,
+    ))
+    assert data.aps[mac].alias == "House53"
+    assert data.stations == previous.stations
+    assert data.last_success_8080 > previous.last_success_8080
 
 
 def test_fetch_snapshot_uses_legacy_status_when_8080_authentication_fails() -> None:

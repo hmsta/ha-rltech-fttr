@@ -91,7 +91,7 @@ def ap_rows(
     for serial in sorted(data.onu_only_serials()):
         info = (registry_info or {}).get(serial, {})
         rows.append({
-            "alias": f"ONU {serial}",
+            "alias": info.get("saved_ap_label") or f"ONU {serial}",
             "hardware_id": serial,
             "sn": serial,
             "online": None,

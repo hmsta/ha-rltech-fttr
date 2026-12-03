@@ -1676,6 +1676,7 @@ class RltechClient:
             station_pages: list[dict[str, Any]] = []
             primary_error: Exception | None = None
             primary_attempted = include_ap_inventory or include_station_inventory
+            station_inventory_succeeded = False
 
             if primary_attempted:
                 if self.token is not None:
@@ -1694,11 +1695,6 @@ class RltechClient:
                         if include_ap_inventory
                         else []
                     )
-                    station_pages = (
-                        await self._fetch_all(self.fetch_station_page, session)
-                        if include_station_inventory
-                        else []
-                    )
                 except AuthenticationError as exc:
                     _LOGGER.warning(
                         "Unable to authenticate to RLTech 8080 inventory: %s", exc
@@ -1707,6 +1703,18 @@ class RltechClient:
                 except Exception as exc:  # noqa: BLE001 - port 80 can still refresh
                     _LOGGER.warning("Unable to fetch RLTech 8080 inventory: %s", exc)
                     primary_error = exc
+                else:
+                    if include_station_inventory:
+                        try:
+                            station_pages = await self._fetch_all(
+                                self.fetch_station_page, session
+                            )
+                        except Exception as exc:  # noqa: BLE001 - AP inventory can still refresh
+                            _LOGGER.warning("Unable to fetch RLTech 8080 stations: %s", exc)
+                            if not include_ap_inventory:
+                                primary_error = exc
+                        else:
+                            station_inventory_succeeded = True
                 finally:
                     try:
                         await asyncio.shield(self.logout(session))
@@ -1762,7 +1770,9 @@ class RltechClient:
                     user_html=None,
                     previous=previous,
                     now=now,
-                    station_retention=station_retention if include_station_inventory else 0,
+                    station_retention=(
+                        station_retention if station_inventory_succeeded else 0
+                    ),
                     poll_duration_ms=int((time.monotonic() - started) * 1000),
                     ap_details=None if include_hardware_status else {},
                 )
@@ -1774,7 +1784,7 @@ class RltechClient:
                             previous.last_success_8080 if previous else None
                         ),
                     )
-                if not include_station_inventory and previous is not None:
+                if not station_inventory_succeeded and previous is not None:
                     data = replace(data, stations=previous.stations)
             elif previous is not None and any_legacy_success:
                 data = replace(
