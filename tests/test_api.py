@@ -974,6 +974,76 @@ def test_mqtt_ap_health_updates_known_ap_only_and_stabilizes_boot_time() -> None
     assert mqtt.merge_ap_health_update(data, unknown, now=now) is data
 
 
+def test_mqtt_ap_bssid_lists_take_precedence_over_primary_addresses() -> None:
+    update = mqtt.parse_ap_health({
+        "Send": "44953BB8DCD0",
+        "Data": {
+            "BssidG24": "44953BB8DCD4",
+            "BssListG24": (
+                " 46953BB8DCD4,44953bb8dcd4,46953BB8DCD4,000000000000,ZZ953BB8DCD4"
+            ),
+            "BssidG5": "44:95:3b:b8:dc:d5",
+        },
+    })
+    assert update is not None
+    assert update.bssid_24 == "46:95:3B:B8:DC:D4, 44:95:3B:B8:DC:D4"
+    assert update.bssid_5 == "44:95:3B:B8:DC:D5"
+
+    update = mqtt.parse_ap_health({
+        "Data": {
+            "Send": "44953BB8DCD0",
+            "BssListG24": "invalid",
+            "BssidG24": "44953BB8DCD4",
+            "BssListG5": "",
+            "BssidG5": "44953BB8DCD5",
+        },
+    })
+    assert update is not None
+    assert update.bssid_24 is None
+    assert update.bssid_5 == ""
+
+
+def test_mqtt_ap_bssids_replace_snapshots_and_survive_concurrent_http_poll() -> None:
+    mac = "44:95:3B:B8:DC:D0"
+    ap = models.RltechAp(
+        mac=mac,
+        sn="RLGM3BB8DCD0",
+        online=True,
+        bssid_24="44:95:3B:B8:DC:D4",
+        bssid_5="44:95:3B:B8:DC:D5",
+    )
+    baseline = models.RltechData(aps={mac: ap})
+    poll_started = datetime(2026, 8, 21, 12, 0, tzinfo=UTC)
+    first = mqtt.merge_ap_health_update(
+        baseline,
+        mqtt.MqttApHealthUpdate(mac=mac, bssid_24="44:95:3B:B8:DC:D4, 46:95:3B:B8:DC:D4"),
+        now=poll_started,
+    )
+    current = mqtt.merge_ap_health_update(
+        first,
+        mqtt.MqttApHealthUpdate(mac=mac, bssid_24="46:95:3B:B8:DC:D4", bssid_5=""),
+        now=poll_started + timedelta(seconds=1),
+    )
+    current = mqtt.merge_ap_health_update(
+        current, mqtt.MqttApHealthUpdate(mac=mac, assoc_count=1),
+        now=poll_started + timedelta(seconds=2),
+    )
+    protected = {mac: {"bssid_24", "bssid_5"}}
+    merged = mqtt.preserve_live_overlay(current, baseline, first, live_ap_fields=protected)
+    [row] = ap_inventory.ap_rows(merged)
+    assert row["bssid_24"] == "46:95:3B:B8:DC:D4"
+    assert row["bssid_5"] == ""
+    assert row["online"] is True
+
+    expired = mqtt.preserve_live_overlay(current, baseline, current)
+    assert expired.aps[mac].bssid_24 == ap.bssid_24
+    assert expired.aps[mac].bssid_5 == ap.bssid_5
+
+    replacement = models.RltechData(aps={mac: replace(ap, sn="RLGM3BB8DCE0")})
+    replaced = mqtt.preserve_live_overlay(current, replacement, first, live_ap_fields=protected)
+    assert replaced.aps == replacement.aps
+
+
 def test_mqtt_ap_lifecycle_updates_known_ap_only() -> None:
     mac = "44:95:3B:B8:DC:D0"
     data = models.RltechData(

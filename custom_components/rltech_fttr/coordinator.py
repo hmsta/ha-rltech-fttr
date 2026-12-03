@@ -308,6 +308,9 @@ class RltechCoordinator(DataUpdateCoordinator[RltechData]):
                 self._record_mqtt_ap_field(update.mac, "online", now)
                 if update.assoc_count is not None:
                     self._record_mqtt_ap_field(update.mac, "assoc_count", now)
+                for field in ("bssid_24", "bssid_5"):
+                    if getattr(update, field) is not None:
+                        self._record_mqtt_ap_field(update.mac, field, now)
         elif cmd in {"APOnline", "APOffline"} and isinstance(
             update, MqttApStatusUpdate
         ):

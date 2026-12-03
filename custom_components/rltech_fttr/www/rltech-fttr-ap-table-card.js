@@ -115,8 +115,8 @@ class RltechFttrApTableCard extends HTMLElement {
       ["assoc_count", "Assoc", null, null, "assoc_count"],
       ["channel_24", "2.4 Ch"],
       ["channel_5", "5 Ch"],
-      ["bssid_24", "2.4 BSSID"],
-      ["bssid_5", "5 BSSID"],
+      ["bssid_24", "2.4 BSSID", (row) => this._bssidCell(row.bssid_24)],
+      ["bssid_5", "5 BSSID", (row) => this._bssidCell(row.bssid_5)],
       ["uplink_label", "Uplink", (row) => this._escape(this._uplinkLabel(row)), (row) => this._uplinkLabel(row)],
       ["uplink", "Uplink raw"],
       ["uplink_port", "Uplink port"],
@@ -694,6 +694,12 @@ class RltechFttrApTableCard extends HTMLElement {
           top: 0;
           z-index: 1;
         }
+        td .bssid-value {
+          display: block;
+          max-width: 22ch;
+          overflow: hidden;
+          text-overflow: ellipsis;
+        }
         th button, .icon-button {
           background: transparent;
           border: 0;
@@ -1235,6 +1241,11 @@ class RltechFttrApTableCard extends HTMLElement {
 
   _detailsButton(index) {
     return `<button class="icon-button" type="button" data-details="${index}" title="More">More</button>`;
+  }
+
+  _bssidCell(value) {
+    const text = this._escape(value === "" ? "No BSSIDs observed" : value);
+    return `<span class="bssid-value" title="${text}">${text}</span>`;
   }
 
   _stateCell(row) {

@@ -80,6 +80,8 @@ class MqttApHealthUpdate:
     memory_usage: float | None = None
     flash_usage: float | None = None
     uptime: int | None = None
+    bssid_24: str | None = None
+    bssid_5: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -234,7 +236,33 @@ def parse_ap_health(message: dict[str, Any]) -> MqttApHealthUpdate | None:
         memory_usage=_float(data.get("MEMUsage")),
         flash_usage=_float(data.get("FlashUsage")),
         uptime=_int(data.get("SysDuration")),
+        bssid_24=_parse_reported_bssids(data, "BssListG24", "BssidG24"),
+        bssid_5=_parse_reported_bssids(data, "BssListG5", "BssidG5"),
     )
+
+
+def _parse_reported_bssids(
+    data: dict[str, Any], list_key: str, primary_key: str
+) -> str | None:
+    """Return the band snapshot, or the primary BSSID from older reports."""
+    value = data.get(list_key, data.get(primary_key))
+    if not isinstance(value, str):
+        return None
+    if list_key in data:
+        if not value.strip():
+            return ""  # The AP observed zero BSSIDs for this band.
+        entries = value.split(",")
+    else:
+        entries = [value.replace(":", "").replace("-", "")]
+
+    bssids: list[str] = []
+    for entry in entries:
+        compact = entry.strip()
+        if compact == "000000000000" or not re.fullmatch(r"[0-9a-fA-F]{12}", compact):
+            continue
+        if bssid := _normalize_mac(compact):
+            bssids.append(bssid)
+    return ", ".join(dict.fromkeys(bssids)) or None
 
 
 def parse_ap_status(payload: str, *, online: bool) -> MqttApStatusUpdate | None:
@@ -341,6 +369,8 @@ def merge_ap_health_update(
     aps[update.mac] = replace(
         ap,
         online=True,
+        bssid_24=_new_or_previous(update.bssid_24, ap.bssid_24),
+        bssid_5=_new_or_previous(update.bssid_5, ap.bssid_5),
         assoc_count=(
             update.assoc_count
             if update.assoc_count is not None
@@ -521,6 +551,9 @@ def _preserve_live_ap_fields(
             updates["version"] = current_ap.version
         if current_ap.ip is not None and "ip" in authoritative_fields:
             updates["ip"] = current_ap.ip
+        for field in ("bssid_24", "bssid_5"):
+            if field in authoritative_fields:
+                updates[field] = getattr(current_ap, field)
         if updates:
             aps[mac] = replace(aps[mac], **updates)
     return aps
