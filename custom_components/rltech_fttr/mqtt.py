@@ -95,6 +95,20 @@ class MqttApStatusUpdate:
     ip: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class MqttEthernetUpdate:
+    """Ethernet clients reported on one AP, with their observed port numbers."""
+
+    ap_mac: str
+    clients: tuple[tuple[str, int], ...]
+
+
+MqttUpdate = (
+    list[MqttStationUpdate] | MqttApHealthUpdate | MqttApStatusUpdate
+    | MqttEthernetUpdate | None
+)
+
+
 @dataclass(slots=True)
 class RltechMqttStats:
     """Runtime MQTT diagnostics."""
@@ -154,9 +168,7 @@ def build_psk_context(psk_identity: str, psk_hex: str) -> ssl.SSLContext:
 def parse_mqtt_payload(
     payload: str,
     topic: str = "",
-) -> tuple[
-    str, list[MqttStationUpdate] | MqttApHealthUpdate | MqttApStatusUpdate | None
-]:
+) -> tuple[str, MqttUpdate]:
     """Parse one MQTT payload into a supported normalized update."""
     if topic in {TOPIC_AP_ONLINE, TOPIC_AP_OFFLINE}:
         online = topic == TOPIC_AP_ONLINE
@@ -175,7 +187,39 @@ def parse_mqtt_payload(
         return cmd, parse_station_list(message)
     if cmd == "XReport_ExtendInfo":
         return cmd, parse_ap_health(message)
+    if cmd == "STA_ACTUAL_PORT_UPDATE":
+        return cmd, parse_ethernet_update(message)
     return cmd or "unknown", None
+
+
+def parse_ethernet_update(message: dict[str, Any]) -> MqttEthernetUpdate | None:
+    """Extract type-0 sightings from a bulk port notification."""
+    data = message.get("Data")
+    if not isinstance(data, str):
+        return None
+    fields = data.split(";")
+    if len(fields) < 3 or fields[0] != "bulkData":
+        return None
+    ap_mac = _normalize_mac(fields[1])
+    if ap_mac is None or not re.fullmatch(r"(?:[0-9A-F]{2}:){5}[0-9A-F]{2}", ap_mac):
+        return None
+    sender = message.get("Send")
+    if sender and _normalize_mac(sender) != ap_mac:
+        return None
+
+    clients = []
+    for record in fields[2:]:
+        parts = [part.strip() for part in record.split(",")]
+        if len(parts) != 4:
+            continue
+        raw_mac, port, connection_type, _vlan = parts
+        if connection_type != "0" or not re.fullmatch(r"[0-9]{1,3}", port):
+            continue
+        if not re.fullmatch(r"[0-9A-Fa-f]{12}", raw_mac) or raw_mac == "000000000000":
+            continue
+        if mac := _normalize_mac(raw_mac):
+            clients.append((mac, int(port)))
+    return MqttEthernetUpdate(ap_mac, tuple(clients)) if clients else None
 
 
 def parse_station_list(message: dict[str, Any]) -> list[MqttStationUpdate]:
@@ -793,17 +837,7 @@ class RltechMqttManager:
         psk_identity: str,
         psk_hex: str,
         client_id: str,
-        apply_update: Callable[
-            [
-                str,
-                list[MqttStationUpdate]
-                | MqttApHealthUpdate
-                | MqttApStatusUpdate
-                | None,
-                datetime,
-            ],
-            None,
-        ],
+        apply_update: Callable[[str, MqttUpdate, datetime], None],
         stats: RltechMqttStats,
     ) -> None:
         self.host = host

@@ -87,6 +87,7 @@ these dashboard resources manually after the integration is installed:
 ```text
 /rltech_fttr/rltech-fttr-station-table-card.js
 /rltech_fttr/rltech-fttr-ap-table-card.js
+/rltech_fttr/rltech-fttr-ethernet-sightings-card.js
 ```
 
 Resource type: JavaScript module.
@@ -200,10 +201,11 @@ with the integration. Both lookups are local and do not create station entities.
 
 ### Dashboard Cards
 
-The integration bundles two Lovelace cards:
+The integration bundles three Lovelace cards:
 
 - Station table card for Wi-Fi client lookup.
 - AP table card for managed AP inventory and AP details.
+- Ethernet sightings card for looking up which AP and LAN port reported a wired client.
 
 ## MQTT live overlay
 
@@ -214,12 +216,29 @@ MQTT is optional. It complements HTTP polling and does not replace it.
 - MQTT can make station rows fresher between HTTP polls.
 - MQTT can update known AP associated-client count, CPU usage, CPU temperature,
   memory usage, flash usage, last boot, and online state.
-- Unknown AP MQTT messages are ignored. AP discovery still comes from HTTP.
+- AP discovery still comes from HTTP. Ethernet sightings can show the reporting
+  AP's MAC before an AP name is available.
 - The Lovelace cards do not redraw on every MQTT message. The station card can
   refresh a narrowed view with debounce/throttling when station data changes.
 
 If MQTT is unavailable or misconfigured, the integration continues to work with
 HTTP polling only.
+
+## Ethernet sightings card
+
+Enable MQTT and add **RLTech FTTR Ethernet Sightings** in the dashboard card
+picker, or use this YAML:
+
+```yaml
+type: custom:rltech-fttr-ethernet-sightings-card
+```
+
+The card shows the reporting AP, client MAC, LAN port, and the time Home
+Assistant received the report. Search by MAC or AP to see where a device was
+previously observed. A sighting records a past observation and does not tell
+you whether the device is still plugged in. The history survives Home
+Assistant restarts and keeps up to 1,000 sightings from the last seven days
+per entry. Set `entry_id` if you have multiple RLTech FTTR entries.
 
 ## Station table card
 
@@ -275,7 +294,7 @@ station count opens the normal HA more-info/history dialog. Other AP fields,
 including channels, uplink details, ONU interface, and source OLT host, remain
 inventory-only table data.
 
-Both table cards accept:
+The station and AP table cards accept:
 
 ```yaml
 entry_id: optional_config_entry_id
@@ -300,7 +319,7 @@ card's table options menu.
 Use `storage_key` if you place multiple cards for the same config entry on
 different dashboards and want separate remembered browser layouts.
 
-Both cards remember the search text in the mobile layout when
+The station and AP cards remember the search text in the mobile layout when
 `remember_preferences` is enabled. Desktop searches last until the card is
 reopened. Use Clear in the mobile layout to remove the saved search.
 

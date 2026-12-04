@@ -36,6 +36,7 @@ oui_enrichment = load_module("oui_enrichment")
 station_inventory = load_module("station_inventory")
 station_freshness = load_module("station_freshness")
 mqtt = load_module("mqtt")
+ethernet_sightings = load_module("ethernet_sightings")
 
 
 def payload(rows, total=None, code=0):
@@ -911,6 +912,76 @@ def test_mqtt_station_update_preserves_zero_total_count() -> None:
     assert cmd == "XReport_StaList"
     merged = mqtt.merge_station_updates(data, updates, now=now)
     assert merged.stations["7C:45:D0:4C:17:59"].total_count == "0"
+
+
+def test_mqtt_port_update_keeps_only_ethernet_records() -> None:
+    message = {
+        "Cmd": "STA_ACTUAL_PORT_UPDATE",
+        "Send": "44953BB8DD90",
+        "Data": (
+            "bulkData;44953BB8DD90;7C45D04C175E,1,1,0;8CA96F0530DD,1,0,40;"
+            "invalid,2,0,40;0123456789AB,invalid,0,40;7C45D04BE2AE,2,0,0"
+        ),
+    }
+    cmd, update = mqtt.parse_mqtt_payload(json.dumps(message), mqtt.TOPIC_AP_NOTIFY)
+    assert cmd == "STA_ACTUAL_PORT_UPDATE"
+    assert update == mqtt.MqttEthernetUpdate(
+        "44:95:3B:B8:DD:90", (("8C:A9:6F:05:30:DD", 1), ("7C:45:D0:4B:E2:AE", 2)),
+    )
+    assert mqtt.parse_ethernet_update({**message, "Send": "44953BB8DCD0"}) is None
+    wifi_only = "bulkData;44953BB8DD90;7C45D04C175E,1,1,0;7C45D04BE2AE,1,1,0"
+    assert mqtt.parse_ethernet_update({**message, "Data": wifi_only}) is None
+
+
+def test_ethernet_sightings_are_retained_across_reload_with_both_limits() -> None:
+    class MemoryStore:
+        saved = "null"
+        pending = None
+        scheduled = 0
+
+        async def async_load(self):
+            return json.loads(self.saved)
+
+        def async_delay_save(self, callback, delay):
+            self.pending = callback
+            self.scheduled += 1
+
+        async def async_save(self, rows):
+            self.saved = json.dumps(rows)
+            self.pending = None
+
+    async def run() -> None:
+        now = datetime(2026, 12, 4, 2, 0, tzinfo=UTC)
+        ap_mac = "44:95:3B:B8:DD:90"
+        mac = "8C:A9:6F:05:30:DD"
+        on_port_1 = mqtt.MqttEthernetUpdate(ap_mac, ((mac, 1),))
+        on_port_2 = mqtt.MqttEthernetUpdate(ap_mac, ((mac, 2),))
+        store = MemoryStore()
+        history = ethernet_sightings.EthernetSightings(store)
+        await history.async_load(now)
+        history.async_record(on_port_1, ap_alias="House47", now=now - timedelta(days=8))
+        for _ in range(1000):
+            history.async_record(on_port_1, ap_alias="House47", now=now)
+        history.async_record(on_port_2, ap_alias="House47", now=now + timedelta(days=1))
+        assert store.scheduled == 1
+        await history.async_flush()
+
+        reloaded = ethernet_sightings.EthernetSightings(store)
+        await reloaded.async_load(now + timedelta(days=1))
+        rows = reloaded.async_rows(now + timedelta(days=1))
+        assert len(rows) == 1000
+        assert rows[0] == {
+            "mac": mac, "ap_mac": ap_mac, "ap_alias": "House47", "port": 2,
+            "seen_at": (now + timedelta(days=1)).timestamp(),
+        }
+        assert all(row["seen_at"] >= now.timestamp() for row in rows)
+        assert [r["port"] for r in rows[:2]] == [2, 1]
+
+        reloaded.async_prune(now + timedelta(days=7, seconds=1))
+        await reloaded.async_flush()
+        assert json.loads(store.saved) == [rows[0]]
+
+    asyncio.run(run())
 
 
 def test_mqtt_stats_exposes_last_station_message() -> None:

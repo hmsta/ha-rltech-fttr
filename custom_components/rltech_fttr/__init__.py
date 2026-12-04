@@ -16,14 +16,19 @@ from homeassistant.components.lovelace.const import (
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_URL
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.storage import Store
+from homeassistant.util import dt as dt_util
 
 from .const import (
     AP_CARD_FILENAME,
     AP_CARD_URL,
     CONF_BASE_URL,
     DOMAIN,
+    ETHERNET_CARD_FILENAME,
+    ETHERNET_CARD_URL,
     PLATFORMS,
     STATION_CARD_FILENAME,
     STATION_CARD_URL,
@@ -33,15 +38,16 @@ from .coordinator import (
     async_clear_ap_ip_conflict_issues,
     build_client,
 )
+from .ethernet_sightings import EthernetSighting, EthernetSightings
 from .oui_enrichment import async_load_oui
 from .websocket import async_setup_websocket
 
 _LOGGER = logging.getLogger(__name__)
 _STATIC_REGISTERED = False
-_CARD_RESOURCES = (STATION_CARD_URL, AP_CARD_URL)
 _CARD_RESOURCE_FILES = {
     STATION_CARD_URL: STATION_CARD_FILENAME,
     AP_CARD_URL: AP_CARD_FILENAME,
+    ETHERNET_CARD_URL: ETHERNET_CARD_FILENAME,
 }
 
 
@@ -171,7 +177,7 @@ async def _ensure_lovelace_card_resources(hass: HomeAssistant) -> None:
         str(item.get(CONF_URL, "")).split("?", 1)[0]: item
         for item in resources.async_items()
     }
-    for url in _CARD_RESOURCES:
+    for url in _CARD_RESOURCE_FILES:
         resource_url = _versioned_card_resource_url(url)
         if existing := existing_by_base_url.get(url):
             if existing.get(CONF_URL) != resource_url:
@@ -189,22 +195,24 @@ async def _ensure_lovelace_card_resources(hass: HomeAssistant) -> None:
         _LOGGER.info("Registered RLTech FTTR Lovelace resource: %s", resource_url)
 
 
+def _ethernet_sightings_store(
+    hass: HomeAssistant, entry_id: str,
+) -> Store[list[EthernetSighting]]:
+    """Return the private history store for one RLTech FTTR entry."""
+    return Store(
+        hass, 1, f"{DOMAIN}.ethernet_sightings.{entry_id}",
+        private=True, atomic_writes=True,
+    )
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up RLTech FTTR from a config entry."""
     global _STATIC_REGISTERED
     if not _STATIC_REGISTERED:
         await hass.http.async_register_static_paths(
             [
-                StaticPathConfig(
-                    STATION_CARD_URL,
-                    str(Path(__file__).parent / "www" / STATION_CARD_FILENAME),
-                    True,
-                ),
-                StaticPathConfig(
-                    AP_CARD_URL,
-                    str(Path(__file__).parent / "www" / AP_CARD_FILENAME),
-                    True,
-                ),
+                StaticPathConfig(url, str(Path(__file__).parent / "www" / filename), True)
+                for url, filename in _CARD_RESOURCE_FILES.items()
             ]
         )
         await _ensure_lovelace_card_resources(hass)
@@ -212,9 +220,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         _STATIC_REGISTERED = True
 
     client = build_client(entry)
-    coordinator = RltechCoordinator(hass, entry, client)
+    store = _ethernet_sightings_store(hass, entry.entry_id)
+    ethernet_sightings = EthernetSightings(store)
+    coordinator = RltechCoordinator(hass, entry, client, ethernet_sightings)
     await async_load_oui()
     await coordinator.async_config_entry_first_refresh()
+    try:
+        await ethernet_sightings.async_load(dt_util.utcnow())
+    except (HomeAssistantError, OSError):
+        store.make_read_only()
+        _LOGGER.exception("Unable to load Ethernet sightings history")
     await coordinator.async_start_station_aging()
 
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
@@ -234,12 +249,17 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         await coordinator.async_stop_mqtt()
     with contextlib.suppress(Exception):
         await coordinator.async_stop_station_aging()
+    hass.data[DOMAIN].pop(entry.entry_id)
+    try:
+        await coordinator.ethernet_sightings.async_flush()
+    except (HomeAssistantError, OSError):
+        _LOGGER.exception("Unable to save Ethernet sightings history")
     with contextlib.suppress(Exception):
         await coordinator.client.logout(async_get_clientsession(hass))
-    hass.data[DOMAIN].pop(entry.entry_id)
     return True
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Clean up persistent issues when a config entry is removed."""
+    """Clean up persistent issues and Ethernet history for the removed entry."""
     async_clear_ap_ip_conflict_issues(hass, entry.entry_id)
+    await _ethernet_sightings_store(hass, entry.entry_id).async_remove()

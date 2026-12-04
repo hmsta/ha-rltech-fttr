@@ -60,6 +60,7 @@ from .const import (
     CONF_STATION_RETENTION,
     CONF_STATION_STALE_AFTER,
 )
+from .ethernet_sightings import EthernetSightings
 from .hostname_enrichment import enrich_from_home_assistant_dhcp
 from .identifiers import ChildDeviceIdentities
 from .models import RltechData, normalize_sn
@@ -67,7 +68,8 @@ from .mqtt import (
     clear_offline_ap_mqtt_health,
     MqttApHealthUpdate,
     MqttApStatusUpdate,
-    MqttStationUpdate,
+    MqttEthernetUpdate,
+    MqttUpdate,
     RltechMqttManager,
     RltechMqttStats,
     merge_ap_health_update,
@@ -92,9 +94,11 @@ class RltechCoordinator(DataUpdateCoordinator[RltechData]):
         hass: HomeAssistant,
         entry: ConfigEntry,
         client: RltechClient,
+        ethernet_sightings: EthernetSightings,
     ) -> None:
         self.config_entry = entry
         self.client = client
+        self.ethernet_sightings = ethernet_sightings
         self.child_identities = ChildDeviceIdentities(
             entry.entry_id,
             (
@@ -209,7 +213,7 @@ class RltechCoordinator(DataUpdateCoordinator[RltechData]):
         if self._station_aging_unsub is not None:
             return
         self._station_aging_unsub = async_track_time_interval(
-            self.hass, self._async_age_station_rows, STATION_AGING_INTERVAL
+            self.hass, self._async_expire_inventory, STATION_AGING_INTERVAL
         )
 
     async def async_stop_station_aging(self) -> None:
@@ -240,8 +244,9 @@ class RltechCoordinator(DataUpdateCoordinator[RltechData]):
             self._mqtt_manager = None
 
     @callback
-    def _async_age_station_rows(self, now: datetime) -> None:
-        """Age station rows on a timer even when all sources are quiet."""
+    def _async_expire_inventory(self, now: datetime) -> None:
+        """Age station rows and prune Ethernet history even when sources are quiet."""
+        self.ethernet_sightings.async_prune(now)
         if self._last_data is None:
             return
         data = self._age_stations(self._last_data, now)
@@ -257,14 +262,17 @@ class RltechCoordinator(DataUpdateCoordinator[RltechData]):
     def async_apply_mqtt_update(
         self,
         cmd: str,
-        update: list[MqttStationUpdate]
-        | MqttApHealthUpdate
-        | MqttApStatusUpdate
-        | None,
+        update: MqttUpdate,
         now: datetime,
     ) -> None:
         """Merge one parsed MQTT update into the in-memory coordinator data."""
         data = self._last_data
+        if cmd == "STA_ACTUAL_PORT_UPDATE" and isinstance(update, MqttEthernetUpdate):
+            ap = data.aps.get(update.ap_mac) if data is not None else None
+            self.ethernet_sightings.async_record(
+                update, ap_alias=ap.alias if ap else None, now=now,
+            )
+            return
         if data is None or update is None:
             return
         if cmd == "XReport_StaList" and isinstance(update, list):

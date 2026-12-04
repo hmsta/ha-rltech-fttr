@@ -12,6 +12,8 @@ STATION_CARD_URL = "/rltech_fttr/rltech-fttr-station-table-card.js"
 STATION_CARD_FILENAME = "rltech-fttr-station-table-card.js"
 AP_CARD_URL = "/rltech_fttr/rltech-fttr-ap-table-card.js"
 AP_CARD_FILENAME = "rltech-fttr-ap-table-card.js"
+ETHERNET_CARD_FILENAME = "rltech-fttr-ethernet-sightings-card.js"
+ETHERNET_CARD_URL = f"/{DOMAIN}/{ETHERNET_CARD_FILENAME}"
 
 CONF_BASE_URL = "base_url"
 CONF_SCAN_INTERVAL = "scan_interval"

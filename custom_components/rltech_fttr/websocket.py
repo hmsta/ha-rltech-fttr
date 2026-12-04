@@ -12,6 +12,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers import entity_registry as er
+from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN, SIGNAL_STATIONS_CHANGED
 from .ap_inventory import ap_rows
@@ -33,6 +34,7 @@ def async_setup_websocket(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, websocket_get_stations)
     websocket_api.async_register_command(hass, websocket_subscribe_station_changes)
     websocket_api.async_register_command(hass, websocket_get_access_points)
+    websocket_api.async_register_command(hass, websocket_get_ethernet_sightings)
 
 
 @websocket_api.websocket_command(
@@ -241,6 +243,41 @@ async def websocket_get_access_points(
             **{key: value for key, value in result.items() if key != "rows"},
         },
     )
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "rltech_fttr/get_ethernet_sightings",
+        vol.Required("entry_id"): str,
+        vol.Optional("page", default=0): vol.Coerce(int),
+        vol.Optional("page_size", default=25): vol.All(vol.Coerce(int), vol.Range(min=1)),
+        vol.Optional("search", default=""): str,
+    }
+)
+@websocket_api.async_response
+async def websocket_get_ethernet_sightings(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict,
+) -> None:
+    """Return the retained Ethernet port reports for one OLT entry."""
+    coordinator = hass.data.get(DOMAIN, {}).get(msg["entry_id"])
+    if coordinator is None:
+        connection.send_error(msg["id"], "not_found", "Unknown RLTech FTTR config entry")
+        return
+
+    result = _table_result(
+        coordinator.ethernet_sightings.async_rows(dt_util.utcnow()),
+        search=msg["search"],
+        filters={},
+        sort_key="seen_at",
+        sort_dir=-1,
+        page=msg["page"],
+        page_size=msg["page_size"],
+        filter_specs={},
+        filter_predicates={},
+    )
+    connection.send_result(msg["id"], {**result, "mqtt_enabled": coordinator.mqtt_stats.enabled})
 
 
 def _table_result(
