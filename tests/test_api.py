@@ -27,6 +27,7 @@ def load_module(name: str):
 models = load_module("models")
 ap_ip_ownership = load_module("ap_ip_ownership")
 ap_device_registry = load_module("ap_device_registry")
+olt_device_registry = load_module("olt_device_registry")
 api = load_module("api")
 identifiers = load_module("identifiers")
 ap_inventory = load_module("ap_inventory")
@@ -50,6 +51,93 @@ def payload(rows, total=None, code=0):
 def test_station_trackers_are_not_a_default_platform() -> None:
     const_text = (PKG_ROOT / "const.py").read_text(encoding="utf-8")
     assert "Platform.DEVICE_TRACKER" not in const_text
+
+
+def test_olt_device_metadata_omits_unknown_fields() -> None:
+    status = api.parse_legacy_runinfo(
+        "X('RH8002GR','V5.0.1-51675','','','','','','44:95:3B:B9:D3:F0',"
+        "'19 Days 18 Hour 44 Min 43 Sec','8','20','RL2024092600019');",
+    )
+    assert olt_device_registry.olt_device_metadata(status) == {
+        "model": "RH8002GR",
+        "sw_version": "V5.0.1-51675",
+        "serial_number": "RL2024092600019",
+    }
+    assert olt_device_registry.olt_device_metadata(None) == {}
+
+
+def test_olt_registry_sync_updates_both_existing_devices_without_clearing_metadata() -> None:
+    main_host, second_host = "192.0.2.1", "192.0.2.2"
+    domain, entry_id = "rltech_fttr", "entry"
+    main = DummyDevice(
+        id="main", name_by_user="Main OLT", model=None, hw_version=None,
+        sw_version=None, serial_number=None,
+    )
+    second = DummyDevice(
+        id="second", name_by_user="Second OLT", model=None, hw_version=None,
+        sw_version=None, serial_number=None,
+    )
+
+    class Registry:
+        devices = {
+            (domain, entry_id): main,
+            (domain, f"{entry_id}_legacy_olt_{second_host}"): second,
+        }
+
+        def __init__(self):
+            self.updates = []
+
+        def async_get_device(self, *, identifiers):
+            return self.devices.get(next(iter(identifiers)))
+
+        def async_update_device(self, device_id, **updates):
+            self.updates.append((device_id, updates))
+            device = next(device for device in self.devices.values() if device.id == device_id)
+            vars(device).update(updates)
+
+    now = datetime(2026, 12, 7, 9, 0, tzinfo=UTC)
+    first = models.RltechData(legacy_sources={
+        host: models.RltechLegacyOltSource(
+            host=host,
+            base_url=f"http://{host}",
+            olt_status=models.RltechOltStatus(
+                gateway_type="RH8002GR", software_version="V5.0.1", serial_number=serial,
+            ),
+            last_success=now,
+        )
+        for host, serial in ((main_host, "RL2024092600019"), (second_host, "RL2024092600020"))
+    })
+    registry = Registry()
+
+    def sync(data, previous):
+        olt_device_registry.sync_olt_device_metadata(
+            registry, controller_identifier=(domain, entry_id), controller_host=main_host,
+            data=data, previous=previous,
+        )
+
+    sync(first, None)
+    assert main.model == second.model == "RH8002GR"
+    assert main.sw_version == second.sw_version == "V5.0.1"
+    assert main.serial_number == "RL2024092600019"
+    assert second.serial_number == "RL2024092600020"
+    assert len(registry.updates) == 2
+
+    next_poll = replace(first, legacy_sources={
+        main_host: first.legacy_sources[main_host],  # Port 80 on the main OLT failed.
+        second_host: replace(
+            first.legacy_sources[second_host],
+            olt_status=models.RltechOltStatus(software_version="V5.0.2"),
+            last_success=now + timedelta(minutes=1),
+        ),
+    })
+    sync(next_poll, first)
+    assert registry.updates[-1] == ("second", {"sw_version": "V5.0.2"})
+    assert len(registry.updates) == 3
+    assert second.serial_number == "RL2024092600020"
+    assert second.model == "RH8002GR"
+    assert second.name_by_user == "Second OLT"
+    sync(next_poll, next_poll)
+    assert len(registry.updates) == 3
 
 
 def test_ap_device_registry_updates_mutable_metadata_only() -> None:

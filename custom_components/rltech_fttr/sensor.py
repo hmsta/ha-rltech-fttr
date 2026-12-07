@@ -726,7 +726,11 @@ class RltechControllerSensor(RltechEntity, SensorEntity):
             self,
             controller_sensor_object_id(_entry_host(entry), description.key),
         )
-        self._attr_device_info = controller_device_info(entry)
+
+    @property
+    def device_info(self):
+        status = self.coordinator.data.olt_status if self.coordinator.data else None
+        return controller_device_info(self.config_entry, status)
 
     @property
     def native_value(self) -> int | float | str | datetime | None:
@@ -754,7 +758,6 @@ class RltechOltStatusSensor(RltechEntity, SensorEntity):
             self,
             controller_sensor_object_id(_entry_host(entry), description.key),
         )
-        self._attr_device_info = controller_device_info(entry)
 
     @property
     def native_value(self) -> int | float | str | bool | datetime | None:

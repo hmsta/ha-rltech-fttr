@@ -16,6 +16,7 @@ from .ap_device_registry import ap_parent_identifier
 from .coordinator import RltechCoordinator
 from .identifiers import child_device_identifier
 from .models import RltechAp, RltechOltStatus
+from .olt_device_registry import olt_device_metadata
 
 
 class RltechEntity(CoordinatorEntity[RltechCoordinator]):
@@ -49,11 +50,8 @@ def controller_device_info(
         identifiers={(DOMAIN, entry.entry_id)},
         manufacturer=status.manufacturer if status and status.manufacturer else "RLTech",
         name=f"RLTech OLT {_base_url_to_host(base_url)}",
-        model=status.gateway_type if status else None,
-        hw_version=status.hardware_version if status else None,
-        sw_version=status.software_version if status else None,
-        serial_number=status.serial_number if status else None,
         configuration_url=base_url,
+        **olt_device_metadata(status),
     )
 
 
@@ -69,12 +67,9 @@ def legacy_olt_device_info(
         identifiers={(DOMAIN, f"{entry.entry_id}_legacy_olt_{host}")},
         manufacturer=status.manufacturer if status and status.manufacturer else "RLTech",
         name=f"RLTech OLT {host}",
-        model=status.gateway_type if status else None,
-        hw_version=status.hardware_version if status else None,
-        sw_version=status.software_version if status else None,
-        serial_number=status.serial_number if status else None,
         configuration_url=f"http://{host}",
         via_device=(DOMAIN, entry.entry_id) if via_controller else None,
+        **olt_device_metadata(status),
     )
 
 

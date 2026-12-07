@@ -78,6 +78,7 @@ from .mqtt import (
     mqtt_status_ap_mac,
     preserve_live_overlay,
 )
+from .olt_device_registry import sync_olt_device_metadata
 from .oui_enrichment import enrich_station_vendors
 from .station_freshness import age_station_data, effective_station_retention
 
@@ -205,6 +206,13 @@ class RltechCoordinator(DataUpdateCoordinator[RltechData]):
             )
         data = self._ap_ip_ownership.apply(data)
         self._sync_ap_ip_conflict_issues(data)
+        sync_olt_device_metadata(
+            dr.async_get(self.hass),
+            controller_identifier=(DOMAIN, self.config_entry.entry_id),
+            controller_host=_entry_host(self.config_entry),
+            data=data,
+            previous=previous,
+        )
         self._last_data = data
         return data
 
