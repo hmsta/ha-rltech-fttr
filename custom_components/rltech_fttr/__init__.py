@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 from pathlib import Path
@@ -18,7 +19,6 @@ from homeassistant.const import CONF_URL
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr, entity_registry as er
-from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
@@ -225,7 +225,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     coordinator = RltechCoordinator(hass, entry, client, ethernet_sightings)
     await async_load_oui()
     await coordinator.async_config_entry_first_refresh()
-    await coordinator.backup.async_load()
+    await asyncio.gather(*(backup.async_load() for backup in coordinator.backups.values()))
     try:
         await ethernet_sightings.async_load(dt_util.utcnow())
     except (HomeAssistantError, OSError):
@@ -237,7 +237,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     _remove_obsolete_primary_legacy_device(hass, entry, coordinator)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     await coordinator.async_start_mqtt()
-    coordinator.backup.async_start()
+    for backup in coordinator.backups.values():
+        backup.async_start()
     return True
 
 
@@ -247,7 +248,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if not unload_ok:
         return False
-    await coordinator.backup.async_stop()
+    await asyncio.gather(*(backup.async_stop() for backup in coordinator.backups.values()))
     with contextlib.suppress(Exception):
         await coordinator.async_stop_mqtt()
     with contextlib.suppress(Exception):
@@ -257,8 +258,6 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         await coordinator.ethernet_sightings.async_flush()
     except (HomeAssistantError, OSError):
         _LOGGER.exception("Unable to save Ethernet sightings history")
-    with contextlib.suppress(Exception):
-        await coordinator.client.close_session(async_get_clientsession(hass))
     return True
 
 

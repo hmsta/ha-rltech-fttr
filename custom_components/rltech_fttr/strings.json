@@ -13,9 +13,9 @@
               "backup_retention": "Versions to keep"
             },
             "data_description": {
-              "nightly_backup": "Download the controller configuration from port 8080 once a day.",
+              "nightly_backup": "Back up each configured OLT once a day using the port 8080 login.",
               "backup_time": "Time in Home Assistant’s configured timezone.",
-              "backup_retention": "Maximum number of successful backup sets, including manual backups."
+              "backup_retention": "Maximum successful backup sets per OLT, including manual backups."
             }
           }
         },
@@ -67,9 +67,9 @@
               "backup_retention": "Versions to keep"
             },
             "data_description": {
-              "nightly_backup": "Download the controller configuration from port 8080 once a day.",
+              "nightly_backup": "Back up each configured OLT once a day using the port 8080 login.",
               "backup_time": "Time in Home Assistant’s configured timezone.",
-              "backup_retention": "Maximum number of successful backup sets, including manual backups."
+              "backup_retention": "Maximum successful backup sets per OLT, including manual backups."
             }
           }
         },

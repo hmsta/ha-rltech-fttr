@@ -1,4 +1,4 @@
-"""Coordinate scheduled and manual backups of the FTTR controller."""
+"""Coordinate scheduled and manual backups of an OLT."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import logging
 from math import ceil
 from pathlib import Path
 from time import monotonic
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant
@@ -37,18 +37,32 @@ _RETRY_DELAY = 15 * 60
 
 
 class RltechBackup:
-    """Keep one backup running per FTTR entry and one retry per night."""
+    """Keep one backup running per OLT and one retry per night."""
 
-    def __init__(self, hass: HomeAssistant, entry: ConfigEntry, client: RltechClient) -> None:
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        entry: ConfigEntry,
+        client: RltechClient,
+        *,
+        additional_olt: bool = False,
+    ) -> None:
         self._hass = hass
         self._client = client
         settings = entry.data.get(CONF_CONFIGURATION_BACKUPS, {})
         self._nightly = settings.get(CONF_NIGHTLY_BACKUP, False)
         self._when = time.fromisoformat(settings.get(CONF_BACKUP_TIME, DEFAULT_BACKUP_TIME))
         self._retention = settings.get(CONF_BACKUP_RETENTION, DEFAULT_BACKUP_RETENTION)
-        host = object_id_slug(urlsplit(client.base_url).hostname or "olt")
-        self._directory = Path(hass.config.path("rltech_fttr_backups", f"{host}_{entry.entry_id}"))
-        self.signal = f"{SIGNAL_BACKUP_COMPLETED}_{entry.entry_id}"
+        self.host = urlsplit(client.base_url).hostname or "olt"
+        # Preserve the existing primary archive path. Encode additional hosts
+        # without slug collisions and keep their paths separate from the primary.
+        directory_name = (
+            f"olt-{quote(self.host, safe='')}" if additional_olt else object_id_slug(self.host)
+        )
+        self._directory = Path(hass.config.path(
+            "rltech_fttr_backups", f"{directory_name}_{entry.entry_id}",
+        ))
+        self.signal = f"{SIGNAL_BACKUP_COMPLETED}_{entry.entry_id}_{self.host}"
         self.last_success: datetime | None = None
         self._schedule_unsub: CALLBACK_TYPE | None = None
         self._retry_unsub: CALLBACK_TYPE | None = None
@@ -66,7 +80,7 @@ class RltechBackup:
                 backup_history, self._directory,
             )
         except OSError:
-            _LOGGER.exception("Unable to read the RLTech backup directory")
+            _LOGGER.exception("Unable to read the RLTech backup directory for %s", self.host)
         else:
             self._history_loaded = True
 
@@ -93,6 +107,10 @@ class RltechBackup:
         self._cancel_retry()
         if self._active is not None:
             await asyncio.shield(asyncio.gather(self._active, return_exceptions=True))
+        try:
+            await self._client.close_session(async_get_clientsession(self._hass))
+        except Exception:  # noqa: BLE001 - finish unloading after a logout failure
+            _LOGGER.warning("Unable to close the RLTech backup session for %s", self.host)
 
     async def async_run(self, *, nightly_date: date | None = None) -> None:
         """Start one backup or report why the request could not start."""
@@ -147,12 +165,16 @@ class RltechBackup:
         try:
             await self.async_run(nightly_date=nightly_date)
         except AuthenticationError:
-            _LOGGER.warning("Unable to authenticate for the scheduled RLTech backup")
+            _LOGGER.warning(
+                "Unable to authenticate for the scheduled RLTech backup of %s", self.host,
+            )
         except Exception as err:  # noqa: BLE001 - a failed backup must not affect polling
             if isinstance(err, AccountBusyError):
-                _LOGGER.info("Scheduled RLTech backup could not start because the OLT UI is busy")
+                _LOGGER.info(
+                    "Scheduled RLTech backup of %s could not start because its UI is busy", self.host,
+                )
             else:
-                _LOGGER.warning("Scheduled RLTech backup failed: %s", err)
+                _LOGGER.warning("Scheduled RLTech backup of %s failed: %s", self.host, err)
             if retry and not self._stopping and self._last_nightly_date == nightly_date:
                 async def retry_nightly(_now: datetime) -> None:
                     if nightly_date != self._last_nightly_date:

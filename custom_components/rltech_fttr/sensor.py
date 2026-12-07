@@ -37,6 +37,7 @@ from .const import (
 from .ap_device_registry import ap_device_registry_updates, ap_parent_identifier
 from .coordinator import RltechCoordinator
 from .entity import (
+    RltechBackupEntity,
     RltechEntity,
     child_device_info,
     controller_device_info,
@@ -440,7 +441,10 @@ async def async_setup_entry(
 ) -> None:
     """Set up RLTech FTTR sensors."""
     coordinator: RltechCoordinator = hass.data[DOMAIN][entry.entry_id]
-    entities: list[SensorEntity] = [RltechLastBackupSensor(entry, coordinator)]
+    entities: list[SensorEntity] = [
+        RltechLastBackupSensor(entry, coordinator, source_host)
+        for source_host in coordinator.backups
+    ]
     entities.extend(
         RltechControllerSensor(entry, coordinator, description)
         for description in CONTROLLER_SENSORS
@@ -740,7 +744,7 @@ class RltechControllerSensor(RltechEntity, SensorEntity):
         return self.entity_description.value_fn(self.coordinator.data)
 
 
-class RltechLastBackupSensor(RltechEntity, SensorEntity):
+class RltechLastBackupSensor(RltechBackupEntity, SensorEntity):
     """Expose the latest completed configuration backup time."""
 
     _attr_device_class = SensorDeviceClass.TIMESTAMP
@@ -748,26 +752,21 @@ class RltechLastBackupSensor(RltechEntity, SensorEntity):
     _attr_translation_key = "last_successful_backup"
     _attr_icon = "mdi:backup-restore"
 
-    def __init__(self, entry: ConfigEntry, coordinator: RltechCoordinator) -> None:
-        super().__init__(entry, coordinator)
-        self._attr_unique_id = f"{entry.entry_id}_last_successful_backup"
-        _set_entity_object_id(
-            self, controller_sensor_object_id(_entry_host(entry), "last_successful_backup"),
-        )
-
-    @property
-    def device_info(self):
-        return controller_device_info(self.config_entry)
+    def __init__(
+        self, entry: ConfigEntry, coordinator: RltechCoordinator, source_host: str | None,
+    ) -> None:
+        super().__init__(entry, coordinator, source_host, "last_successful_backup")
+        self.entity_id = f"sensor.{self._attr_suggested_object_id}"
 
     @property
     def native_value(self) -> datetime | None:
-        return self.coordinator.backup.last_success
+        return self.backup.last_success
 
     async def async_added_to_hass(self) -> None:
         """Refresh when a backup completes, even between OLT polls."""
         await super().async_added_to_hass()
         self.async_on_remove(async_dispatcher_connect(
-            self.hass, self.coordinator.backup.signal, self.async_write_ha_state,
+            self.hass, self.backup.signal, self.async_write_ha_state,
         ))
 
 

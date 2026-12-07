@@ -14,7 +14,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from .const import CONF_BASE_URL, DOMAIN
 from .ap_device_registry import ap_parent_identifier
 from .coordinator import RltechCoordinator
-from .identifiers import child_device_identifier
+from .identifiers import child_device_identifier, controller_sensor_object_id
 from .models import RltechAp, RltechOltStatus
 from .olt_device_registry import olt_device_metadata
 
@@ -32,6 +32,32 @@ class RltechEntity(CoordinatorEntity[RltechCoordinator]):
     def available(self) -> bool:
         """Keep last known values visible across temporary poll failures."""
         return self.coordinator.data is not None
+
+
+class RltechBackupEntity(RltechEntity):
+    """Attach a backup entity to the same registered device as OLT status."""
+
+    def __init__(
+        self,
+        entry: ConfigEntry,
+        coordinator: RltechCoordinator,
+        source_host: str | None,
+        key: str,
+    ) -> None:
+        super().__init__(entry, coordinator)
+        self.backup = coordinator.backups[source_host]
+        self._source_host = source_host
+        device_key = entry.entry_id
+        if source_host is not None:
+            device_key = f"{device_key}_legacy_olt_{source_host}"
+        self._attr_unique_id = f"{device_key}_{key}"
+        self._attr_suggested_object_id = controller_sensor_object_id(self.backup.host, key)
+
+    @property
+    def device_info(self) -> DeviceInfo:
+        if self._source_host is None:
+            return controller_device_info(self.config_entry)
+        return legacy_olt_device_info(self.config_entry, self._source_host)
 
 
 def _base_url_to_host(value: str) -> str:

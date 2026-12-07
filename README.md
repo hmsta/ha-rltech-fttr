@@ -212,17 +212,19 @@ The integration bundles three Lovelace cards:
 Open **Reconfigure → Configuration backups** to enable nightly exports and
 choose a backup time in Home Assistant's timezone. Nightly backups are off by
 default. The suggested time is 03:00, and the default retention is seven
-successful backup sets per FTTR entry.
+successful backup sets per OLT. The schedule covers the main OLT and all
+configured additional OLT hosts. Each host must accept the port `8080`
+username and password from the integration setup.
 
 If Home Assistant starts after the scheduled time, it runs that day's backup
-once unless a nightly run already succeeded. A manual backup does not satisfy
-the nightly schedule.
+for each OLT that has yet to finish its nightly run. A manual backup does not
+satisfy the nightly schedule.
 
-On the OLT device page, **Configuration → Back up now** works regardless of
-the nightly setting. **Diagnostics → Last successful backup** shows when the
-most recent set was saved. Manual and nightly runs share the same retention
-limit. Extra presses during a run or within a minute of the last manual start
-show an error instead of starting another backup.
+On each OLT device page, **Configuration → Back up now** works regardless of
+the nightly setting. **Diagnostics → Last successful backup** shows when that
+OLT's most recent set was saved. Manual and nightly runs share the per-OLT
+retention limit. Extra presses during a run or within a minute of the last
+manual start show an error.
 
 The integration downloads the ROMFILE export and the ACAP database when the
 port 8080 web UI offers it. The files are saved as dated sets under

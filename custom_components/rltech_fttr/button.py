@@ -15,10 +15,10 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .api import AccountBusyError, RltechError
-from .const import CONF_BASE_URL, DOMAIN
+from .const import DOMAIN
 from .coordinator import RltechCoordinator
-from .entity import RltechEntity, _base_url_to_host, child_device_info, controller_device_info
-from .identifiers import child_entity_object_id, child_entity_unique_id, controller_sensor_object_id
+from .entity import RltechBackupEntity, RltechEntity, child_device_info
+from .identifiers import child_entity_object_id, child_entity_unique_id
 from .models import RltechAp
 
 _LOGGER = logging.getLogger(__name__)
@@ -30,10 +30,13 @@ async def async_setup_entry(
     entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """Set up the controller backup button and the AP reboot buttons."""
+    """Set up the OLT backup buttons and the AP reboot buttons."""
     coordinator: RltechCoordinator = hass.data[DOMAIN][entry.entry_id]
     known_aps: set[str] = set()
-    async_add_entities([RltechBackupButton(entry, coordinator)])
+    async_add_entities([
+        RltechBackupButton(entry, coordinator, source_host)
+        for source_host in coordinator.backups
+    ])
 
     def add_dynamic_entities() -> None:
         if coordinator.data is None:
@@ -51,27 +54,23 @@ async def async_setup_entry(
     entry.async_on_unload(coordinator.async_add_listener(add_dynamic_entities))
 
 
-class RltechBackupButton(RltechEntity, ButtonEntity):
+class RltechBackupButton(RltechBackupEntity, ButtonEntity):
     """Download the OLT configuration on demand."""
 
     _attr_entity_category = EntityCategory.CONFIG
     _attr_translation_key = "backup_now"
     _attr_icon = "mdi:content-save-outline"
 
-    def __init__(self, entry: ConfigEntry, coordinator: RltechCoordinator) -> None:
-        super().__init__(entry, coordinator)
-        self._attr_unique_id = f"{entry.entry_id}_backup_now"
-        host = _base_url_to_host(entry.data[CONF_BASE_URL])
-        self.entity_id = f"button.{controller_sensor_object_id(host, 'backup_now')}"
-
-    @property
-    def device_info(self):
-        return controller_device_info(self.config_entry)
+    def __init__(
+        self, entry: ConfigEntry, coordinator: RltechCoordinator, source_host: str | None,
+    ) -> None:
+        super().__init__(entry, coordinator, source_host, "backup_now")
+        self.entity_id = f"button.{self._attr_suggested_object_id}"
 
     async def async_press(self) -> None:
         """Run a manual backup under the same limits as the nightly job."""
         try:
-            await self.coordinator.backup.async_run()
+            await self.backup.async_run()
         except AccountBusyError as err:
             raise HomeAssistantError("The OLT web UI is already in use. Try again later.") from err
         except HomeAssistantError:
@@ -79,7 +78,7 @@ class RltechBackupButton(RltechEntity, ButtonEntity):
         except RltechError as err:
             raise HomeAssistantError(f"Unable to back up the OLT: {err}") from err
         except Exception as err:
-            _LOGGER.exception("Unable to back up the RLTech controller")
+            _LOGGER.exception("Unable to back up RLTech OLT %s", self.backup.host)
             raise HomeAssistantError("Unable to back up the OLT. See the HA log.") from err
 
 

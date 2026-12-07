@@ -100,7 +100,20 @@ class RltechCoordinator(DataUpdateCoordinator[RltechData]):
     ) -> None:
         self.config_entry = entry
         self.client = client
-        self.backup = RltechBackup(hass, entry, client)
+        self.backups: dict[str | None, RltechBackup] = {
+            None: RltechBackup(hass, entry, client),
+        }
+        controller_host = _entry_host(entry)
+        for url in client.legacy_base_urls:
+            host = urlsplit(url).hostname
+            if not host or host == controller_host or host in self.backups:
+                continue
+            address = f"[{host}]" if ":" in host else host
+            backup_client = RltechClient(
+                f"http://{address}:8080", client.username, client.password,
+                timeout=client.timeout,
+            )
+            self.backups[host] = RltechBackup(hass, entry, backup_client, additional_olt=True)
         self.ethernet_sightings = ethernet_sightings
         self.child_identities = ChildDeviceIdentities(
             entry.entry_id,
