@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import closing
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from importlib import util
 import json
 from pathlib import Path
@@ -146,7 +146,7 @@ def test_backup_archive_publishes_and_rotates_only_complete_sets(tmp_path) -> No
         db.commit()
     valid = {"romfile.cfg": b"<ROMFILE><Settings/></ROMFILE>", "acap.db": source.read_bytes()}
     first = backup_archive.save_backup(directory, valid, 2)
-    assert backup_archive.latest_backup(directory) == first
+    assert backup_archive.backup_history(directory) == (first, None)
     original = next(directory.iterdir())
     assert {path.name: path.read_bytes() for path in original.iterdir()} == valid
 
@@ -157,14 +157,26 @@ def test_backup_archive_publishes_and_rotates_only_complete_sets(tmp_path) -> No
     else:
         raise AssertionError("The incomplete ACAP file was accepted")
     assert list(directory.iterdir()) == [original]
-    assert backup_archive.latest_backup(directory) == first
+    assert backup_archive.backup_history(directory) == (first, None)
 
     unrelated = directory / "notes"
     unrelated.mkdir()
     second = backup_archive.save_backup(directory, valid, 1)
-    assert backup_archive.latest_backup(directory) == second
+    assert backup_archive.backup_history(directory) == (second, None)
     assert not original.exists()
     assert unrelated.is_dir()
+
+
+def test_backup_history_keeps_the_nightly_date_after_manually_rotating_the_set(tmp_path) -> None:
+    exports = {"romfile.cfg": b"<ROMFILE><Settings/></ROMFILE>"}
+    day = date(2026, 12, 7)
+    nightly = backup_archive.save_backup(tmp_path, exports, 1, day)
+    assert backup_archive.backup_history(tmp_path) == (nightly, day)
+    nightly_dir = next(tmp_path.iterdir())
+
+    manual = backup_archive.save_backup(tmp_path, exports, 1, day)
+    assert not nightly_dir.exists()
+    assert backup_archive.backup_history(tmp_path) == (manual, day)
 
 
 def test_olt_device_metadata_omits_unknown_fields() -> None:

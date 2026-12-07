@@ -214,6 +214,10 @@ choose a backup time in Home Assistant's timezone. Nightly backups are off by
 default. The suggested time is 03:00, and the default retention is seven
 successful backup sets per FTTR entry.
 
+If Home Assistant starts after the scheduled time, it runs that day's backup
+once unless a nightly run already succeeded. A manual backup does not satisfy
+the nightly schedule.
+
 On the OLT device page, **Configuration → Back up now** works regardless of
 the nightly setting. **Diagnostics → Last successful backup** shows when the
 most recent set was saved. Manual and nightly runs share the same retention

@@ -71,7 +71,7 @@ class RltechBackupButton(RltechEntity, ButtonEntity):
     async def async_press(self) -> None:
         """Run a manual backup under the same limits as the nightly job."""
         try:
-            await self.coordinator.backup.async_run(manual=True)
+            await self.coordinator.backup.async_run()
         except AccountBusyError as err:
             raise HomeAssistantError("The OLT web UI is already in use. Try again later.") from err
         except HomeAssistantError:

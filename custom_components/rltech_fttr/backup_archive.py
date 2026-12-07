@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from contextlib import closing
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 import logging
 import os
 from pathlib import Path
@@ -16,6 +16,7 @@ from .api import ROMFILE_EXPORTS, UnexpectedResponse
 
 _LOGGER = logging.getLogger(__name__)
 _SET_NAME = "%Y%m%dT%H%M%S.%fZ"
+_NIGHTLY_DATE_FILE = "nightly-date.txt"
 
 
 def _sets(directory: Path) -> list[tuple[datetime, Path]]:
@@ -37,10 +38,19 @@ def _sets(directory: Path) -> list[tuple[datetime, Path]]:
     return sorted(sets, reverse=True)
 
 
-def latest_backup(directory: Path) -> datetime | None:
-    """Return the date of the latest committed backup."""
+def backup_history(directory: Path) -> tuple[datetime | None, date | None]:
+    """Return the latest backup time and the last completed nightly date."""
     sets = _sets(directory)
-    return sets[0][0] if sets else None
+    latest = sets[0][0] if sets else None
+    for _, path in sets:
+        try:
+            nightly = date.fromisoformat(
+                (path / _NIGHTLY_DATE_FILE).read_text(encoding="ascii").strip()
+            )
+        except (FileNotFoundError, ValueError):
+            continue
+        return latest, nightly
+    return latest, None
 
 
 def _validate_romfile(filename: str, data: bytes) -> None:
@@ -75,17 +85,25 @@ def _validate_acap(path: Path) -> None:
         raise UnexpectedResponse("ACAP export is not a readable SQLite database") from err
 
 
-def save_backup(directory: Path, exports: dict[str, bytes], retention: int) -> datetime:
-    """Validate and atomically publish a complete set before deleting old ones."""
+def save_backup(
+    directory: Path,
+    exports: dict[str, bytes],
+    retention: int,
+    last_nightly: date | None = None,
+) -> datetime:
+    """Publish the exports and nightly completion date before deleting old sets."""
     romfiles = exports.keys() & ROMFILE_EXPORTS
     if len(romfiles) != 1 or exports.keys() - ROMFILE_EXPORTS - {"acap.db"}:
         raise UnexpectedResponse("Backup does not contain the expected files")
     romfile = romfiles.pop()
     _validate_romfile(romfile, exports[romfile])
+    files = dict(exports)
+    if last_nightly is not None:
+        files[_NIGHTLY_DATE_FILE] = last_nightly.isoformat().encode("ascii")
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".pending-", dir=directory) as temporary:
         staging = Path(temporary)
-        for filename, content in exports.items():
+        for filename, content in files.items():
             with (staging / filename).open("xb") as file:
                 file.write(content)
                 file.flush()
