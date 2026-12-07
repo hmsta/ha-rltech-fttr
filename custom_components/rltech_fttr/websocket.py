@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from functools import cmp_to_key
+from ipaddress import ip_address
 from typing import Any, Callable
 
 import voluptuous as vol
@@ -16,6 +17,7 @@ from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN, SIGNAL_STATIONS_CHANGED
 from .ap_inventory import ap_rows
+from .ethernet_sightings import ethernet_sighting_rows
 from .identifiers import (
     AP_SENSOR_KEYS,
     ChildDeviceIdentities,
@@ -252,6 +254,10 @@ async def websocket_get_access_points(
         vol.Optional("page", default=0): vol.Coerce(int),
         vol.Optional("page_size", default=25): vol.All(vol.Coerce(int), vol.Range(min=1)),
         vol.Optional("search", default=""): str,
+        vol.Optional("sort_key", default="seen_at"): vol.In(
+            ["mac", "ip", "hostname", "vendor", "ap_alias", "port", "seen_at"],
+        ),
+        vol.Optional("sort_dir", default=-1): vol.In([1, -1]),
     }
 )
 @websocket_api.async_response
@@ -266,18 +272,35 @@ async def websocket_get_ethernet_sightings(
         connection.send_error(msg["id"], "not_found", "Unknown RLTech FTTR config entry")
         return
 
+    sightings = coordinator.ethernet_sightings.async_rows(dt_util.utcnow())
     result = _table_result(
-        coordinator.ethernet_sightings.async_rows(dt_util.utcnow()),
+        ethernet_sighting_rows(hass, sightings),
         search=msg["search"],
         filters={},
-        sort_key="seen_at",
-        sort_dir=-1,
+        sort_key=msg["sort_key"],
+        sort_dir=msg["sort_dir"],
         page=msg["page"],
         page_size=msg["page_size"],
         filter_specs={},
         filter_predicates={},
+        sort_values={
+            "ip": _ethernet_ip_sort_value,
+            "ap_alias": lambda row: row.get("ap_alias") or row.get("ap_mac"),
+        },
     )
     connection.send_result(msg["id"], {**result, "mqtt_enabled": coordinator.mqtt_stats.enabled})
+
+
+def _ethernet_ip_sort_value(row: dict[str, Any]) -> str | None:
+    """Sort numeric IP addresses by family and address without losing IPv6 precision."""
+    value = row.get("ip")
+    if not value:
+        return None
+    try:
+        address = ip_address(value)
+    except ValueError:
+        return value
+    return f"{address.version}:{address.packed.hex()}"
 
 
 def _table_result(

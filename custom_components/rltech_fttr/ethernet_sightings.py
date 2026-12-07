@@ -3,14 +3,21 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, TypedDict
+import logging
+from typing import TYPE_CHECKING, Any, TypedDict
+
+from .dhcp_enrichment import clean_hostname, normalize_lookup_mac
+from .hostname_enrichment import dhcp_address_data
+from .oui_enrichment import lookup_mac_vendor
 
 if TYPE_CHECKING:
+    from homeassistant.core import HomeAssistant
     from homeassistant.helpers.storage import Store
 
     from .mqtt import MqttEthernetUpdate
 
 
+_LOGGER = logging.getLogger(__name__)
 MAX_SIGHTINGS = 1000
 SIGHTING_RETENTION = timedelta(days=7)
 SAVE_DELAY = 10
@@ -24,6 +31,33 @@ class EthernetSighting(TypedDict):
     mac: str
     port: int
     seen_at: float
+
+
+def ethernet_sighting_rows(
+    hass: HomeAssistant, sightings: list[EthernetSighting],
+) -> list[dict[str, Any]]:
+    """Attach current DHCP and vendor information to retained reports for display."""
+    if not sightings:
+        return []
+    try:
+        dhcp_by_mac = {
+            mac: address
+            for key, address in dhcp_address_data(hass).items()
+            if (mac := normalize_lookup_mac(key)) is not None
+        }
+    except Exception as err:  # noqa: BLE001 - still show sightings if enrichment fails
+        _LOGGER.debug("Unable to read DHCP data for Ethernet sightings: %s", err)
+        dhcp_by_mac = {}
+
+    clients: dict[str, dict[str, str | None]] = {}
+    for client_mac in dict.fromkeys(sighting["mac"] for sighting in sightings):
+        address = dhcp_by_mac.get(normalize_lookup_mac(client_mac) or "", {})
+        clients[client_mac] = {
+            "ip": address.get("ip") or None,
+            "hostname": clean_hostname(address.get("hostname")),
+            "vendor": lookup_mac_vendor(client_mac),
+        }
+    return [{**sighting, **clients[sighting["mac"]]} for sighting in sightings]
 
 
 class EthernetSightings:

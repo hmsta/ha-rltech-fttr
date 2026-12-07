@@ -1147,6 +1147,39 @@ def test_mqtt_port_update_keeps_only_ethernet_records() -> None:
     assert mqtt.parse_ethernet_update({**message, "Data": wifi_only}) is None
 
 
+def test_ethernet_sighting_rows_use_current_dhcp_data_by_mac(monkeypatch) -> None:
+    report = {
+        "ap_mac": "44:95:3B:B8:E0:60", "ap_alias": "Office", "mac": "7C:45:D0:4C:17:59",
+        "port": 1, "seen_at": 123.0,
+    }
+    unknown = {**report, "mac": "02:00:00:00:00:01"}
+    cache = {"7c45d04c1759": {"ip": "192.168.40.57", "hostname": "unknown"}}
+    monkeypatch.setattr(ethernet_sightings, "dhcp_address_data", lambda _hass: cache)
+    monkeypatch.setattr(
+        ethernet_sightings, "lookup_mac_vendor",
+        lambda mac: "Sample Vendor" if mac == report["mac"] else None,
+    )
+
+    rows = ethernet_sightings.ethernet_sighting_rows(None, [report, unknown])
+    assert rows == [
+        {**report, "ip": "192.168.40.57", "hostname": None, "vendor": "Sample Vendor"},
+        {**unknown, "ip": None, "hostname": None, "vendor": None},
+    ]
+    cache["7c45d04c1759"] = {"ip": "", "hostname": "office-pc"}
+    assert ethernet_sightings.ethernet_sighting_rows(None, [report]) == [
+        {**report, "ip": None, "hostname": "office-pc", "vendor": "Sample Vendor"},
+    ]
+    assert set(report) == {"ap_mac", "ap_alias", "mac", "port", "seen_at"}
+
+    def unavailable(_hass):
+        raise ImportError("DHCP unavailable")
+
+    monkeypatch.setattr(ethernet_sightings, "dhcp_address_data", unavailable)
+    assert ethernet_sightings.ethernet_sighting_rows(None, [report]) == [
+        {**report, "ip": None, "hostname": None, "vendor": "Sample Vendor"},
+    ]
+
+
 def test_ethernet_sightings_are_retained_across_reload_with_both_limits() -> None:
     class MemoryStore:
         saved = "null"

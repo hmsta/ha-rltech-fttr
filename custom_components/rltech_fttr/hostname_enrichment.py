@@ -70,7 +70,7 @@ def _dhcp_hostname_lookup(hass: HomeAssistant) -> tuple[dict[str, str], dict[str
     by_mac: dict[str, str] = {}
     by_ip: dict[str, str] = {}
 
-    for mac_address, data in _dhcp_address_data(hass).items():
+    for mac_address, data in dhcp_address_data(hass).items():
         hostname = clean_hostname(_info_value(data, "hostname"))
         if hostname is None:
             continue
@@ -86,7 +86,7 @@ def _dhcp_hostname_lookup(hass: HomeAssistant) -> tuple[dict[str, str], dict[str
     return by_mac, by_ip
 
 
-def _dhcp_address_data(hass: HomeAssistant) -> dict[str, dict[str, str]]:
+def dhcp_address_data(hass: HomeAssistant) -> dict[str, dict[str, str]]:
     """Return DHCP address data across Home Assistant helper API versions."""
     try:
         from homeassistant.components.dhcp.helpers import async_discovered_service_info

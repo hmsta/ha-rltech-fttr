@@ -30,7 +30,7 @@ def enrich_station_vendors(
     lookup_fn: Callable[[str], str | None] | None = None,
 ) -> RltechData:
     """Fill missing station vendor names from the local OUI database."""
-    lookup_fn = lookup_fn or _aiooui_vendor_lookup
+    lookup_fn = lookup_fn or lookup_mac_vendor
     stations: dict[str, RltechStation] = {}
     changed = False
     for mac, station in data.stations.items():
@@ -48,7 +48,7 @@ def enrich_station_vendors(
     return replace(data, stations=stations)
 
 
-def _aiooui_vendor_lookup(mac: str) -> str | None:
+def lookup_mac_vendor(mac: str) -> str | None:
     """Return an aiooui vendor lookup, or None if data is unavailable."""
     try:
         import aiooui
@@ -57,7 +57,7 @@ def _aiooui_vendor_lookup(mac: str) -> str | None:
     try:
         if not aiooui.is_loaded():
             return None
-        return aiooui.get_vendor(mac)
+        return _clean_vendor(aiooui.get_vendor(mac))
     except RuntimeError:
         return None
 
