@@ -22,6 +22,7 @@ from homeassistant.const import (
 )
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import (
@@ -439,7 +440,7 @@ async def async_setup_entry(
 ) -> None:
     """Set up RLTech FTTR sensors."""
     coordinator: RltechCoordinator = hass.data[DOMAIN][entry.entry_id]
-    entities: list[SensorEntity] = []
+    entities: list[SensorEntity] = [RltechLastBackupSensor(entry, coordinator)]
     entities.extend(
         RltechControllerSensor(entry, coordinator, description)
         for description in CONTROLLER_SENSORS
@@ -737,6 +738,37 @@ class RltechControllerSensor(RltechEntity, SensorEntity):
         if self.coordinator.data is None:
             return None
         return self.entity_description.value_fn(self.coordinator.data)
+
+
+class RltechLastBackupSensor(RltechEntity, SensorEntity):
+    """Expose the latest completed configuration backup time."""
+
+    _attr_device_class = SensorDeviceClass.TIMESTAMP
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_translation_key = "last_successful_backup"
+    _attr_icon = "mdi:backup-restore"
+
+    def __init__(self, entry: ConfigEntry, coordinator: RltechCoordinator) -> None:
+        super().__init__(entry, coordinator)
+        self._attr_unique_id = f"{entry.entry_id}_last_successful_backup"
+        _set_entity_object_id(
+            self, controller_sensor_object_id(_entry_host(entry), "last_successful_backup"),
+        )
+
+    @property
+    def device_info(self):
+        return controller_device_info(self.config_entry)
+
+    @property
+    def native_value(self) -> datetime | None:
+        return self.coordinator.backup.last_success
+
+    async def async_added_to_hass(self) -> None:
+        """Refresh when a backup completes, even between OLT polls."""
+        await super().async_added_to_hass()
+        self.async_on_remove(async_dispatcher_connect(
+            self.hass, self.coordinator.backup.signal, self.async_write_ha_state,
+        ))
 
 
 class RltechOltStatusSensor(RltechEntity, SensorEntity):

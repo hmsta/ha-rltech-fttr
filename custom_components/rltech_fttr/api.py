@@ -50,6 +50,8 @@ BANDWIDTH_MAP = {
     5: "20/40/80/160 MHz",
 }
 _BOOT_TIME_DRIFT_GRACE = timedelta(minutes=2)
+ROMFILE_EXPORTS = frozenset({"romfile.cfg", "romfile_encode.cfg", "romfile_encrypt.cfg"})
+_MAX_BACKUP_DOWNLOAD = 32 * 1024 * 1024
 
 
 def _client_timeout(seconds: int) -> Any:
@@ -80,6 +82,21 @@ class UnexpectedResponse(RltechError):
 
 class LegacyAuthenticationError(RltechError):
     """The legacy port-80 UI rejected credentials."""
+
+
+def _backup_exports(page: str) -> list[str]:
+    """Read the named exports from the authenticated upgrade page."""
+    match = re.search(r"\bfunction\s+backup_settings\s*\([^)]*\)\s*\{([^}]+)\}", page)
+    romfiles = (
+        set(re.findall(r'''["']/([^/'"]+)["']''', match[1])) & ROMFILE_EXPORTS
+        if match else set()
+    )
+    if len(romfiles) != 1:
+        raise UnexpectedResponse("Upgrade page did not advertise one supported ROMFILE export")
+    exports = [romfiles.pop()]
+    if re.search(r"\bfunction\s+backup_acap_db\s*\(", page):
+        exports.append("acap.db")
+    return exports
 
 
 def eboo_value(fields: Sequence[tuple[str, str]]) -> str:
@@ -1129,10 +1146,62 @@ class RltechClient:
                 raise UnexpectedResponse(f"logout HTTP status {response.status}")
         self.token = None
 
+    async def validate_credentials(self, session: Any, username: str, password: str) -> None:
+        """Test credentials without competing with this client's normal requests."""
+        async with self._lock:
+            await self.logout(session)
+            self.token = await self._login_to_base_url(session, self.base_url, username, password)
+            await self.logout(session)
+
+    async def close_session(self, session: Any) -> None:
+        """Close the retained session after any ongoing request finishes."""
+        async with self._lock:
+            await self.logout(session)
+
     def _require_token(self) -> str:
         if self.token is None:
             raise SessionExpired("not authenticated")
         return self.token
+
+    async def fetch_config_backup(self, session: Any) -> dict[str, bytes]:
+        """Download the controller's read-only exports in one serialized login."""
+        async with self._lock:
+            await self.logout(session)
+            try:
+                await self.login(session)
+                page = await self._fetch_backup_resource(session, "/cgi-bin/upgrade.asp")
+                exports = _backup_exports(page.decode("utf-8", errors="replace"))
+                return {
+                    filename: await self._fetch_backup_resource(session, f"/{filename}")
+                    for filename in exports
+                }
+            finally:
+                try:
+                    await self.logout(session)
+                except Exception:  # noqa: BLE001 - keep the token for a later cleanup attempt
+                    _LOGGER.warning("RLTech could not log out after the configuration backup")
+
+    async def _fetch_backup_resource(self, session: Any, path: str) -> bytes:
+        """Read a bounded response without following login redirects."""
+        page = f"{self.base_url}/cgi-bin/upgrade.asp"
+        async with session.get(
+            f"{self.base_url}{path}",
+            headers={"Cookie": f"ecntToken={self._require_token()}", "Referer": page},
+            allow_redirects=False,
+            timeout=_client_timeout(self.timeout),
+        ) as response:
+            if response.status != 200:
+                raise UnexpectedResponse(f"Backup resource {path} returned HTTP {response.status}")
+            data = bytearray()
+            async for chunk in response.content.iter_chunked(65536):
+                data.extend(chunk)
+                if len(data) > _MAX_BACKUP_DOWNLOAD:
+                    raise UnexpectedResponse(f"Backup resource {path} exceeded the size limit")
+            if path != "/cgi-bin/upgrade.asp":
+                content_type = response.headers.get("Content-Type", "").lower()
+                if content_type.startswith(("text/html", "application/xhtml+xml")):
+                    raise UnexpectedResponse(f"Backup resource {path} returned a web page")
+        return bytes(data)
 
     async def fetch_device_html(self, session: Any) -> str:
         """Fetch the optional OLT/controller status page."""

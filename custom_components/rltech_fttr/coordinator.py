@@ -23,6 +23,7 @@ from homeassistant.util import dt as dt_util
 
 from .api import AccountBusyError, AuthenticationError, RltechClient
 from .ap_ip_ownership import ApIpOwnershipTracker
+from .backup import RltechBackup
 from .const import (
     CONF_BASE_URL,
     CONF_ENABLE_AP_POLLING,
@@ -99,6 +100,7 @@ class RltechCoordinator(DataUpdateCoordinator[RltechData]):
     ) -> None:
         self.config_entry = entry
         self.client = client
+        self.backup = RltechBackup(hass, entry, client)
         self.ethernet_sightings = ethernet_sightings
         self.child_identities = ChildDeviceIdentities(
             entry.entry_id,

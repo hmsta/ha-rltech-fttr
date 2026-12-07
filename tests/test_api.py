@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from importlib import util
 import json
 from pathlib import Path
+import sqlite3
 import sys
 
 PKG_ROOT = Path(__file__).parents[1] / "custom_components" / "rltech_fttr"
@@ -29,6 +31,7 @@ ap_ip_ownership = load_module("ap_ip_ownership")
 ap_device_registry = load_module("ap_device_registry")
 olt_device_registry = load_module("olt_device_registry")
 api = load_module("api")
+backup_archive = load_module("backup_archive")
 identifiers = load_module("identifiers")
 ap_inventory = load_module("ap_inventory")
 dhcp_enrichment = load_module("dhcp_enrichment")
@@ -51,6 +54,117 @@ def payload(rows, total=None, code=0):
 def test_station_trackers_are_not_a_default_platform() -> None:
     const_text = (PKG_ROOT / "const.py").read_text(encoding="utf-8")
     assert "Platform.DEVICE_TRACKER" not in const_text
+
+
+def test_config_backup_holds_the_poll_lock_and_downloads_advertised_files() -> None:
+    async def run() -> None:
+        client = api.RltechClient("http://olt:8080", "user", "password")
+        session = FakeSession([
+            FakeResponse(200, json.dumps({"Privilege": "1", "Active": "1", "ecntToken": "tok"})),
+            BackupResponse(
+                b"function backup_settings() { var cfg = '/romfile_encrypt.cfg'; }"
+                b"function backup_acap_db() { var db = '/acap.db'; }",
+            ),
+            BackupResponse(b"encrypted payload"),
+            BackupResponse(b"sqlite payload"),
+            FakeResponse(200, ""),
+        ])
+        async with client._lock:
+            task = asyncio.create_task(client.fetch_config_backup(session))
+            await asyncio.sleep(0)
+            assert session.calls == []
+        assert await task == {
+            "romfile_encrypt.cfg": b"encrypted payload", "acap.db": b"sqlite payload",
+        }
+        assert [(method, url.removeprefix(client.base_url)) for method, url, _ in session.calls] == [
+            ("POST", "/cgi-bin/check_auth.json"),
+            ("GET", "/cgi-bin/upgrade.asp"),
+            ("GET", "/romfile_encrypt.cfg"),
+            ("GET", "/acap.db"),
+            ("GET", "/cgi-bin/logout.cgi"),
+        ]
+        assert session.calls[3][2]["allow_redirects"] is False
+        assert client.token is None
+
+    asyncio.run(run())
+
+
+def test_config_backup_busy_session_and_failed_download_cleanup() -> None:
+    async def run() -> None:
+        client = api.RltechClient("http://olt:8080", "user", "password")
+        busy = FakeSession([FakeResponse(200, '{"Logged":"1"}')])
+        try:
+            await client.fetch_config_backup(busy)
+        except api.AccountBusyError:
+            pass
+        else:
+            raise AssertionError("The backup attempted to use a busy UI")
+        assert len(busy.calls) == 1  # Leave the operator's session alone.
+
+        failed = FakeSession([
+            FakeResponse(200, json.dumps({"Privilege": "1", "Active": "1", "ecntToken": "tok"})),
+            BackupResponse(b"function backup_settings() { var cfg = '/romfile.cfg'; }"),
+            BackupResponse(b"<html>Login</html>", headers={"Content-Type": "text/html"}),
+            FakeResponse(200, ""),
+        ])
+        try:
+            await client.fetch_config_backup(failed)
+        except api.UnexpectedResponse:
+            pass
+        else:
+            raise AssertionError("The backup accepted a login page")
+        assert failed.calls[-1][1].endswith("/logout.cgi")
+        assert client.token is None
+
+    asyncio.run(run())
+
+
+def test_8080_reconfigure_validation_waits_for_the_active_client() -> None:
+    async def run() -> None:
+        client = api.RltechClient("http://olt:8080", "original-user", "original-pass")
+        session = FakeSession([
+            FakeResponse(200, '{"Privilege":"1","Active":"1","ecntToken":"tok"}'),
+            FakeResponse(200, ""),
+        ])
+        async with client._lock:
+            task = asyncio.create_task(client.validate_credentials(session, "new-user", "new-pass"))
+            await asyncio.sleep(0)
+            assert session.calls == []
+        await task
+        assert ("username", "new-user") in session.calls[0][2]["data"]
+        assert client.username == "original-user"
+        assert client.token is None
+
+    asyncio.run(run())
+
+
+def test_backup_archive_publishes_and_rotates_only_complete_sets(tmp_path) -> None:
+    directory = tmp_path / "olt-backups"
+    source = tmp_path / "test.db"
+    with closing(sqlite3.connect(source)) as db:
+        db.execute("CREATE TABLE ap_list (id INTEGER PRIMARY KEY)")
+        db.commit()
+    valid = {"romfile.cfg": b"<ROMFILE><Settings/></ROMFILE>", "acap.db": source.read_bytes()}
+    first = backup_archive.save_backup(directory, valid, 2)
+    assert backup_archive.latest_backup(directory) == first
+    original = next(directory.iterdir())
+    assert {path.name: path.read_bytes() for path in original.iterdir()} == valid
+
+    try:
+        backup_archive.save_backup(directory, {**valid, "acap.db": b"partial"}, 1)
+    except api.UnexpectedResponse:
+        pass
+    else:
+        raise AssertionError("The incomplete ACAP file was accepted")
+    assert list(directory.iterdir()) == [original]
+    assert backup_archive.latest_backup(directory) == first
+
+    unrelated = directory / "notes"
+    unrelated.mkdir()
+    second = backup_archive.save_backup(directory, valid, 1)
+    assert backup_archive.latest_backup(directory) == second
+    assert not original.exists()
+    assert unrelated.is_dir()
 
 
 def test_olt_device_metadata_omits_unknown_fields() -> None:
@@ -3675,6 +3789,16 @@ class FakeSession:
     def get(self, url, **kwargs):
         self.calls.append(("GET", url, kwargs))
         return self.responses.pop(0)
+
+
+class BackupResponse(FakeResponse):
+    def __init__(self, body: bytes, headers=None) -> None:
+        super().__init__(200, "", headers)
+        self.content = self
+        self._bytes = body
+
+    async def iter_chunked(self, _size: int):
+        yield self._bytes
 
 
 class DummyDevice:

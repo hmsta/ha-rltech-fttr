@@ -9,7 +9,7 @@ import voluptuous as vol
 
 from homeassistant import config_entries
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
-from homeassistant.data_entry_flow import FlowResult
+from homeassistant.data_entry_flow import FlowResult, section
 from homeassistant.helpers import selector
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
@@ -17,7 +17,10 @@ from .api import AccountBusyError, AuthenticationError, RltechClient
 from .const import (
     CONF_AP_PASSWORD,
     CONF_AP_USERNAME,
+    CONF_BACKUP_RETENTION,
+    CONF_BACKUP_TIME,
     CONF_BASE_URL,
+    CONF_CONFIGURATION_BACKUPS,
     CONF_ENABLE_AP_POLLING,
     CONF_ENABLE_HARDWARE_STATUS,
     CONF_ENABLE_MQTT,
@@ -30,6 +33,7 @@ from .const import (
     CONF_MQTT_PSK,
     CONF_MQTT_PSK_IDENTITY,
     CONF_MQTT_USERNAME,
+    CONF_NIGHTLY_BACKUP,
     CONF_AP_AREA_ID,
     CONF_SCAN_INTERVAL,
     CONF_STATION_STALE_AFTER,
@@ -37,6 +41,8 @@ from .const import (
     DEFAULT_BASE_URL,
     DEFAULT_AP_PASSWORD,
     DEFAULT_AP_USERNAME,
+    DEFAULT_BACKUP_RETENTION,
+    DEFAULT_BACKUP_TIME,
     DEFAULT_USERNAME,
     DEFAULT_ENABLE_HARDWARE_STATUS,
     DEFAULT_ENABLE_AP_POLLING,
@@ -132,6 +138,7 @@ def _apply_derived_fields(user_input: dict[str, Any]) -> None:
 
 def _schema(defaults: dict[str, Any] | None = None) -> vol.Schema:
     defaults = defaults or {}
+    backup = defaults.get(CONF_CONFIGURATION_BACKUPS, {})
     password_selector = selector.TextSelector(
         selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)
     )
@@ -218,23 +225,35 @@ def _schema(defaults: dict[str, Any] | None = None) -> vol.Schema:
             ): str,
             vol.Optional(CONF_AP_PASSWORD): password_selector,
             ap_area_key: selector.AreaSelector(),
+            vol.Optional(CONF_CONFIGURATION_BACKUPS): section(
+                vol.Schema({
+                    vol.Required(
+                        CONF_NIGHTLY_BACKUP, default=backup.get(CONF_NIGHTLY_BACKUP, False),
+                    ): bool,
+                    vol.Required(
+                        CONF_BACKUP_TIME, default=backup.get(CONF_BACKUP_TIME, DEFAULT_BACKUP_TIME),
+                    ): selector.TimeSelector(),
+                    vol.Required(
+                        CONF_BACKUP_RETENTION,
+                        default=backup.get(CONF_BACKUP_RETENTION, DEFAULT_BACKUP_RETENTION),
+                    ): vol.All(vol.Coerce(int), vol.Range(min=1)),
+                }),
+                {"collapsed": True},
+            ),
         }
     )
     return vol.Schema(schema)
 
 
-async def _validate_input(hass, user_input: dict[str, Any]) -> None:
+async def _validate_input(hass, user_input: dict[str, Any], entry_id: str | None = None) -> None:
     """Validate credentials by doing one short login/logout."""
     session = async_get_clientsession(hass)
-    client = RltechClient(
-        user_input[CONF_BASE_URL],
-        user_input[CONF_USERNAME],
-        user_input[CONF_PASSWORD],
-    )
-    try:
-        await client.login(session)
-    finally:
-        await client.logout(session)
+    base_url = user_input[CONF_BASE_URL]
+    coordinator = hass.data.get(DOMAIN, {}).get(entry_id)
+    client = coordinator.client if coordinator is not None else None
+    if client is None or client.base_url != base_url:
+        client = RltechClient(base_url, user_input[CONF_USERNAME], user_input[CONF_PASSWORD])
+    await client.validate_credentials(session, user_input[CONF_USERNAME], user_input[CONF_PASSWORD])
 
 
 class RltechConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -338,7 +357,9 @@ class RltechConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 await self.async_set_unique_id(unique_id)
                 self._abort_if_unique_id_configured()
             try:
-                await _validate_input(self.hass, data)
+                changed = {key for key, value in data.items() if value != entry.data.get(key)}
+                if changed != {CONF_CONFIGURATION_BACKUPS}:
+                    await _validate_input(self.hass, data, entry.entry_id)
             except AuthenticationError:
                 errors["base"] = "invalid_auth"
             except AccountBusyError:

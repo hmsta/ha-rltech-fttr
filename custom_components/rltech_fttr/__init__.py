@@ -225,6 +225,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     coordinator = RltechCoordinator(hass, entry, client, ethernet_sightings)
     await async_load_oui()
     await coordinator.async_config_entry_first_refresh()
+    await coordinator.backup.async_load()
     try:
         await ethernet_sightings.async_load(dt_util.utcnow())
     except (HomeAssistantError, OSError):
@@ -236,6 +237,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     _remove_obsolete_primary_legacy_device(hass, entry, coordinator)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     await coordinator.async_start_mqtt()
+    coordinator.backup.async_start()
     return True
 
 
@@ -245,6 +247,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if not unload_ok:
         return False
+    await coordinator.backup.async_stop()
     with contextlib.suppress(Exception):
         await coordinator.async_stop_mqtt()
     with contextlib.suppress(Exception):
@@ -255,7 +258,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     except (HomeAssistantError, OSError):
         _LOGGER.exception("Unable to save Ethernet sightings history")
     with contextlib.suppress(Exception):
-        await coordinator.client.logout(async_get_clientsession(hass))
+        await coordinator.client.close_session(async_get_clientsession(hass))
     return True
 
 

@@ -207,6 +207,26 @@ The integration bundles three Lovelace cards:
 - AP table card for managed AP inventory and AP details.
 - Ethernet sightings card for looking up which AP and LAN port reported a wired client.
 
+## Configuration backups
+
+Open **Reconfigure → Configuration backups** to enable nightly exports and
+choose a backup time in Home Assistant's timezone. Nightly backups are off by
+default. The suggested time is 03:00, and the default retention is seven
+successful backup sets per FTTR entry.
+
+On the OLT device page, **Configuration → Back up now** works regardless of
+the nightly setting. **Diagnostics → Last successful backup** shows when the
+most recent set was saved. Manual and nightly runs share the same retention
+limit. Extra presses during a run or within a minute of the last manual start
+show an error instead of starting another backup.
+
+The integration downloads the ROMFILE export and the ACAP database when the
+port 8080 web UI offers it. The files are saved as dated sets under
+`rltech_fttr_backups/` in your Home Assistant configuration directory. Export
+files can contain credentials and should be kept private. A failed download
+keeps the previous sets. A failed nightly job retries once after 15 minutes
+for a busy session or a temporary error.
+
 ## MQTT live overlay
 
 MQTT is optional. It complements HTTP polling and does not replace it.
