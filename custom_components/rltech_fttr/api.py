@@ -50,6 +50,8 @@ BANDWIDTH_MAP = {
     5: "20/40/80/160 MHz",
 }
 _BOOT_TIME_DRIFT_GRACE = timedelta(minutes=2)
+# The OLT can truncate the embedded JSON when too many stations are requested.
+_STATION_PAGE_SIZE = 50
 ROMFILE_EXPORTS = frozenset({"romfile.cfg", "romfile_encode.cfg", "romfile_encrypt.cfg"})
 _MAX_BACKUP_DOWNLOAD = 32 * 1024 * 1024
 
@@ -1254,7 +1256,7 @@ class RltechClient:
         session: Any,
         *,
         page: int = 1,
-        page_size: int = 10000,
+        page_size: int = _STATION_PAGE_SIZE,
     ) -> dict[str, Any]:
         """Fetch one station-list page."""
         token = self._require_token()
@@ -1781,7 +1783,7 @@ class RltechClient:
                     if include_station_inventory:
                         try:
                             station_pages = await self._fetch_all(
-                                self.fetch_station_page, session
+                                self.fetch_station_page, session, page_size=_STATION_PAGE_SIZE,
                             )
                         except Exception as exc:  # noqa: BLE001 - AP inventory can still refresh
                             _LOGGER.warning("Unable to fetch RLTech 8080 stations: %s", exc)

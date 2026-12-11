@@ -3408,6 +3408,30 @@ def test_station_fetch_failure_keeps_fresh_ap_inventory_and_previous_stations() 
     assert data.last_success_8080 > previous.last_success_8080
 
 
+def test_fetch_snapshot_paginates_http_stations_in_the_same_session() -> None:
+    client = api.RltechClient("http://olt:8080", "user", "password")
+    rows = [{"Mac": f"0200000000{number:02X}"} for number in range(53)]
+    session = FakeSession([
+        FakeResponse(200, '{"Logged":"0","Privilege":"1","Active":"1","ecntToken":"tok"}'),
+        FakeResponse(200, html_payload("AP_manage", payload([]))),
+        FakeResponse(200, html_payload("STA_manage", payload(rows[:50], total=len(rows)))),
+        FakeResponse(200, html_payload("STA_manage", payload(rows[50:], total=len(rows)))),
+        FakeResponse(200, ""),
+    ])
+
+    data = asyncio.run(client.fetch_snapshot(session, include_hardware_status=False))
+
+    assert set(data.stations) == {api.normalize_mac(row["Mac"]) for row in rows}
+    assert [url.rsplit("/", 1)[-1] for _, url, _ in session.calls] == [
+        "check_auth.json", "ap_online_list.asp", "ap_wlan_ac_client_list.asp",
+        "ap_wlan_ac_client_list.asp", "logout.cgi",
+    ]
+    assert [dict(call[2]["data"])["pageidx_rows"] for call in session.calls[1:4]] == [
+        "1,10000", "1,50", "2,50",
+    ]
+    assert client.token is None
+
+
 def test_malformed_station_row_does_not_block_ap_or_port_80_updates() -> None:
     mac = "44:95:3B:B8:DC:D0"
     sn = "RLGM3BB8DCD0"
