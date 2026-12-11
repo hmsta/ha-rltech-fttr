@@ -14,6 +14,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from .const import CONF_BASE_URL, DOMAIN
 from .ap_device_registry import ap_parent_identifier
 from .coordinator import RltechCoordinator
+from .device_registry_compat import devices_with_connection, registered_device
 from .identifiers import child_device_identifier, controller_sensor_object_id
 from .models import RltechAp, RltechOltStatus
 from .olt_device_registry import olt_device_metadata
@@ -57,7 +58,9 @@ class RltechBackupEntity(RltechEntity):
     def device_info(self) -> DeviceInfo:
         if self._source_host is None:
             return controller_device_info(self.config_entry)
-        return legacy_olt_device_info(self.config_entry, self._source_host)
+        return legacy_olt_device_info(
+            self.coordinator.hass, self.config_entry, self._source_host,
+        )
 
 
 def _base_url_to_host(value: str) -> str:
@@ -82,11 +85,10 @@ def controller_device_info(
 
 
 def legacy_olt_device_info(
+    hass: HomeAssistant,
     entry: ConfigEntry,
     host: str,
     status: RltechOltStatus | None = None,
-    *,
-    via_controller: bool = True,
 ) -> DeviceInfo:
     """Return device info for an additional legacy port-80 OLT source."""
     return DeviceInfo(
@@ -94,9 +96,20 @@ def legacy_olt_device_info(
         manufacturer=status.manufacturer if status and status.manufacturer else "RLTech",
         name=f"RLTech OLT {host}",
         configuration_url=f"http://{host}",
-        via_device=(DOMAIN, entry.entry_id) if via_controller else None,
+        **_via_device_info(dr.async_get(hass), entry.entry_id, entry.entry_id),
         **olt_device_metadata(status),
     )
+
+
+def _via_device_info(
+    registry: dr.DeviceRegistry, entry_id: str, parent_identifier: str,
+) -> dict[str, str | tuple[str, str]]:
+    """Resolve a registered parent, omitting the link until it can be resolved."""
+    identifier = (DOMAIN, parent_identifier)
+    if not hasattr(DeviceInfo, "via_device_id"):
+        return {"via_device": identifier}
+    parent = registered_device(registry, identifier, entry_id)
+    return {"via_device_id": parent.id} if parent is not None else {}
 
 
 def child_device_info(
@@ -108,13 +121,14 @@ def child_device_info(
     source_host: str | None = None,
 ) -> DeviceInfo:
     """Register AP and ONU capabilities against the same device identifier."""
-    identifiers = {(DOMAIN, child_device_identifier(entry.entry_id, hardware_id))}
-    info = DeviceInfo(identifiers=identifiers)
+    identifier = (DOMAIN, child_device_identifier(entry.entry_id, hardware_id))
     registry = dr.async_get(hass)
-    existing = registry.async_get_device(identifiers=identifiers)
+    existing = registered_device(registry, identifier, entry.entry_id)
+    parent = {}
     if source_host or existing is None or existing.via_device_id is None:
-        info["via_device"] = (
-            DOMAIN,
+        parent = _via_device_info(
+            registry,
+            entry.entry_id,
             ap_parent_identifier(
                 entry.entry_id,
                 _base_url_to_host(entry.data[CONF_BASE_URL]),
@@ -122,22 +136,28 @@ def child_device_info(
             ),
         )
     if ap is not None:
-        connections = {(dr.CONNECTION_NETWORK_MAC, ap.mac)}
-        mac_owner = registry.async_get_device(connections=connections)
-        if mac_owner is None or (existing is not None and mac_owner.id == existing.id):
-            info["connections"] = connections
-        info.update(
+        connection = (dr.CONNECTION_NETWORK_MAC, ap.mac)
+        owners = devices_with_connection(registry, connection)
+        connections = {}
+        if all(existing is not None and owner.id == existing.id for owner in owners):
+            connections = {"connections": {connection}}
+        return DeviceInfo(
+            identifiers={identifier},
             manufacturer="RLTech",
             name=f"RLTech AP {ap.alias or hardware_id}",
             model=ap.model,
             sw_version=ap.version,
             serial_number=ap.sn,
             configuration_url=urlunsplit(("http", ap.ip, "", "", "")) if ap.ip else None,
+            **parent,
+            **connections,
         )
-    elif existing is None:
-        info.update(
+    if existing is None:
+        return DeviceInfo(
+            identifiers={identifier},
             manufacturer="RLTech",
             name=f"RLTech ONU {hardware_id}",
             serial_number=hardware_id,
+            **parent,
         )
-    return info
+    return DeviceInfo(identifiers={identifier}, **parent)

@@ -38,6 +38,8 @@ from .coordinator import (
     async_clear_ap_ip_conflict_issues,
     build_client,
 )
+from .device_registry_compat import registered_device
+from .entity import controller_device_info
 from .ethernet_sightings import EthernetSighting, EthernetSightings
 from .oui_enrichment import async_load_oui
 from .websocket import async_setup_websocket
@@ -64,11 +66,11 @@ def _remove_obsolete_primary_legacy_device(
     if not host:
         return
     device_registry = dr.async_get(hass)
-    canonical = device_registry.async_get_device(
-        identifiers={(DOMAIN, entry.entry_id)}
+    canonical = registered_device(
+        device_registry, (DOMAIN, entry.entry_id), entry.entry_id,
     )
-    duplicate = device_registry.async_get_device(
-        identifiers={(DOMAIN, f"{entry.entry_id}_legacy_olt_{host}")}
+    duplicate = registered_device(
+        device_registry, (DOMAIN, f"{entry.entry_id}_legacy_olt_{host}"), entry.entry_id,
     )
     if canonical is None or duplicate is None:
         return
@@ -235,6 +237,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
     _remove_obsolete_primary_legacy_device(hass, entry, coordinator)
+    registry = dr.async_get(hass)
+    # Register the parent before the sensor and button platforms need its ID.
+    if (register := getattr(registry, "async_get_or_create_from_info", None)) is not None:
+        if registered_device(registry, (DOMAIN, entry.entry_id), entry.entry_id) is None:
+            register(
+                config_entry_id=entry.entry_id,
+                device_info=controller_device_info(
+                    entry, coordinator.data.olt_status if coordinator.data else None,
+                ),
+            )
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     await coordinator.async_start_mqtt()
     for backup in coordinator.backups.values():

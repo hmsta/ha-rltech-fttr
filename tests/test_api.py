@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import closing
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from importlib import util
 import json
 from pathlib import Path
 import sqlite3
 import sys
+from types import ModuleType, SimpleNamespace
+
+import pytest
 
 PKG_ROOT = Path(__file__).parents[1] / "custom_components" / "rltech_fttr"
 
@@ -29,6 +32,7 @@ def load_module(name: str):
 models = load_module("models")
 ap_ip_ownership = load_module("ap_ip_ownership")
 ap_device_registry = load_module("ap_device_registry")
+device_registry_compat = load_module("device_registry_compat")
 olt_device_registry = load_module("olt_device_registry")
 api = load_module("api")
 backup_archive = load_module("backup_archive")
@@ -54,6 +58,150 @@ def payload(rows, total=None, code=0):
 def test_station_trackers_are_not_a_default_platform() -> None:
     const_text = (PKG_ROOT / "const.py").read_text(encoding="utf-8")
     assert "Platform.DEVICE_TRACKER" not in const_text
+
+
+@pytest.fixture(params=["legacy", "current"])
+def device_info_api(request, monkeypatch):
+    """Load the real integration helpers with either HA device registry API shape."""
+    current = request.param == "current"
+    unset = object()
+
+    @dataclass(kw_only=True, slots=True)
+    class CurrentDeviceInfo:
+        identifiers: set
+        connections: object = unset
+        configuration_url: object = unset
+        manufacturer: object = unset
+        name: object = unset
+        model: object = unset
+        serial_number: object = unset
+        hw_version: object = unset
+        sw_version: object = unset
+        via_device_id: object = unset
+
+    class LegacyRegistry:
+        def async_get_device(self, *, identifiers=None, connections=None):
+            if identifiers:
+                return devices.get((entry_id, next(iter(identifiers))))
+            return next(iter(owners), None)
+
+    class CurrentRegistry:
+        def async_get_device_by_identifier(self, identifier, config_entry_id):
+            assert config_entry_id == entry_id
+            return devices.get((config_entry_id, identifier))
+
+        def async_get_devices(self, *, connections):
+            assert len(connections) == 1
+            return owners
+
+    class CoordinatorEntity:
+        @classmethod
+        def __class_getitem__(cls, _item):
+            return cls
+
+    devices, owners = {}, []
+    entry_id = "entry"
+    registry = CurrentRegistry() if current else LegacyRegistry()
+
+    modules = {
+        "homeassistant": {},
+        "homeassistant.core": {"HomeAssistant": object},
+        "homeassistant.config_entries": {"ConfigEntry": object},
+        "homeassistant.helpers": {},
+        "homeassistant.helpers.device_registry": {
+            "DeviceInfo": CurrentDeviceInfo if current else dict,
+            "async_get": lambda _hass: registry,
+            "CONNECTION_NETWORK_MAC": "mac",
+        },
+        "homeassistant.helpers.update_coordinator": {"CoordinatorEntity": CoordinatorEntity},
+        "custom_components.rltech_fttr.const": {"CONF_BASE_URL": "base_url", "DOMAIN": "rltech_fttr"},
+        "custom_components.rltech_fttr.coordinator": {"RltechCoordinator": object},
+    }
+    for name, attributes in modules.items():
+        module = ModuleType(name)
+        vars(module).update(attributes)
+        monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.setitem(sys.modules, "custom_components.rltech_fttr.entity", ModuleType("entity"))
+    entity = load_module("entity")
+
+    def values(info):
+        if not current:
+            return info
+        return {
+            field: value for field in info.__slots__
+            if (value := getattr(info, field)) is not unset
+        }
+
+    return SimpleNamespace(
+        entity=entity, current=current, values=values, devices=devices, owners=owners,
+        entry=SimpleNamespace(entry_id=entry_id, data={"base_url": "http://172.20.11.1:8080"}),
+    )
+
+
+def test_device_info_preserves_olt_ap_and_onu_identifiers_and_parent(device_info_api) -> None:
+    ha = device_info_api
+    domain, host, serial = "rltech_fttr", "172.20.11.2", "RLGM3BB8DDA0"
+    primary = (domain, "entry")
+    secondary = (domain, f"entry_legacy_olt_{host}")
+    child = (domain, f"entry_ap_{serial}")
+    ha.devices[("entry", primary)] = SimpleNamespace(id="primary-id")
+    ha.devices[("entry", secondary)] = SimpleNamespace(id="secondary-id")
+    ap = models.RltechAp(
+        mac="44:95:3B:B8:DD:A0", sn=serial, alias="House73", ip="172.20.11.22",
+        model="RH802GW-AX3", version="V0.0.54",
+    )
+
+    def parent(identifier, device_id):
+        return {"via_device_id": device_id} if ha.current else {"via_device": identifier}
+
+    assert ha.values(ha.entity.controller_device_info(ha.entry))["identifiers"] == {primary}
+    olt = ha.values(ha.entity.legacy_olt_device_info(None, ha.entry, host))
+    assert olt == {
+        "identifiers": {secondary}, "manufacturer": "RLTech", "name": f"RLTech OLT {host}",
+        "configuration_url": f"http://{host}", **parent(primary, "primary-id"),
+    }
+    new_ap = ha.values(ha.entity.child_device_info(None, ha.entry, serial, ap))
+    assert new_ap["identifiers"] == {child}
+    assert new_ap["connections"] == {("mac", ap.mac)}
+    assert parent(primary, "primary-id").items() <= new_ap.items()
+    onu = ha.values(ha.entity.child_device_info(None, ha.entry, serial, None, source_host=host))
+    assert onu == {
+        "identifiers": {child}, "manufacturer": "RLTech", "name": f"RLTech ONU {serial}",
+        "serial_number": serial, **parent(secondary, "secondary-id"),
+    }
+    existing = SimpleNamespace(id="known-device", via_device_id="secondary-id")
+    ha.devices[("entry", child)] = existing
+    ha.owners.append(existing)
+    info = ha.values(ha.entity.child_device_info(None, ha.entry, serial, ap, source_host=host))
+    assert info == {
+        "identifiers": onu["identifiers"], "connections": {("mac", ap.mac)},
+        "manufacturer": "RLTech", "name": "RLTech AP House73", "model": ap.model,
+        "sw_version": ap.version, "serial_number": serial, "configuration_url": f"http://{ap.ip}",
+        **parent(secondary, "secondary-id"),
+    }
+
+    ha.owners[:] = [SimpleNamespace(id="another-device")]
+    info = ha.values(ha.entity.child_device_info(None, ha.entry, serial, ap))
+    assert "connections" not in info
+    assert not {"via_device", "via_device_id"} & info.keys()
+    assert ha.values(ha.entity.child_device_info(None, ha.entry, serial, None)) == {
+        "identifiers": {child},
+    }
+
+
+def test_device_info_handles_parent_registration_order(device_info_api) -> None:
+    ha = device_info_api
+    host, serial = "172.20.11.2", "RLGM3BB8DDA0"
+    info = ha.values(ha.entity.child_device_info(None, ha.entry, serial, None, source_host=host))
+    if ha.current:
+        assert "via_device_id" not in info
+        ha.devices[("entry", ("rltech_fttr", f"entry_legacy_olt_{host}"))] = SimpleNamespace(
+            id="secondary-id",
+        )
+        info = ha.values(ha.entity.child_device_info(None, ha.entry, serial, None, source_host=host))
+        assert info["via_device_id"] == "secondary-id"
+    else:
+        assert info["via_device"] == ("rltech_fttr", f"entry_legacy_olt_{host}")
 
 
 def test_config_backup_holds_the_poll_lock_and_downloads_advertised_files() -> None:

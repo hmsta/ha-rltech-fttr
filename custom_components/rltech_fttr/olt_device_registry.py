@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from .ap_device_registry import ap_parent_identifier
+from .device_registry_compat import registered_device
 from .models import RltechData, RltechOltStatus
 
 if TYPE_CHECKING:
@@ -49,7 +50,7 @@ def sync_olt_device_metadata(
         if not metadata:
             continue
         identifier = ap_parent_identifier(entry_id, controller_host, host)
-        device = registry.async_get_device(identifiers={(domain, identifier)})
+        device = registered_device(registry, (domain, identifier), entry_id)
         if device is None:
             continue
         updates = {

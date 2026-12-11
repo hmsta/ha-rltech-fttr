@@ -36,6 +36,7 @@ from .const import (
 )
 from .ap_device_registry import ap_device_registry_updates, ap_parent_identifier
 from .coordinator import RltechCoordinator
+from .device_registry_compat import registered_device
 from .entity import (
     RltechBackupEntity,
     RltechEntity,
@@ -672,8 +673,9 @@ async def _async_sync_ap_device_registry(
     for _ in range(5):
         remaining = {}
         for sn, ap in pending.items():
-            device = device_registry.async_get_device(
-                identifiers={(DOMAIN, child_device_identifier(entry.entry_id, sn))},
+            device = registered_device(
+                device_registry, (DOMAIN, child_device_identifier(entry.entry_id, sn)),
+                entry.entry_id,
             )
             if device is None:
                 remaining[sn] = ap
@@ -687,8 +689,8 @@ async def _async_sync_ap_device_registry(
                     controller_host,
                     source_host,
                 )
-                parent = device_registry.async_get_device(
-                    identifiers={(DOMAIN, parent_identifier)}
+                parent = registered_device(
+                    device_registry, (DOMAIN, parent_identifier), entry.entry_id,
                 )
                 if parent is not None:
                     parent_device_id = parent.id
@@ -835,6 +837,7 @@ class RltechLegacyOltStatusSensor(RltechEntity, SensorEntity):
     def device_info(self):
         source = self._source
         return legacy_olt_device_info(
+            self.coordinator.hass,
             self.config_entry,
             self._host,
             source.olt_status if source else None,
@@ -1054,6 +1057,7 @@ class RltechLanPortSensor(RltechEntity, SensorEntity):
             else None
         )
         return legacy_olt_device_info(
+            self.coordinator.hass,
             self.config_entry,
             self._source_host,
             source.olt_status if source else None,
@@ -1130,6 +1134,7 @@ class RltechLanPonPortSensor(RltechEntity, SensorEntity):
             else None
         )
         return legacy_olt_device_info(
+            self.coordinator.hass,
             self.config_entry,
             self._source_host,
             source.olt_status if source else None,
