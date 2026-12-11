@@ -1328,6 +1328,29 @@ def test_ethernet_sighting_rows_use_current_dhcp_data_by_mac(monkeypatch) -> Non
     ]
 
 
+def test_ethernet_sighting_rows_keep_latest_report_per_client_ap_and_port(monkeypatch) -> None:
+    monkeypatch.setattr(ethernet_sightings, "dhcp_address_data", lambda _hass: {})
+    monkeypatch.setattr(ethernet_sightings, "lookup_mac_vendor", lambda _mac: None)
+    first = {
+        "ap_mac": "44:95:3B:B8:E0:60", "ap_alias": "Office", "mac": "7C:45:D0:4C:17:59",
+        "port": 1, "seen_at": 101.0,
+    }
+    latest = {**first, "ap_alias": "Living", "seen_at": 103.0}
+    repeated = {**first, "ap_mac": "44953bb8e060", "mac": "7c45d04c1759", "seen_at": 102.0}
+    other_port = {**first, "port": 2}
+    other_ap = {**first, "ap_mac": "44:95:3B:B8:E0:70"}
+    other_client = {**first, "mac": "02:00:00:00:00:01"}
+    history = [first, other_port, latest, repeated, other_ap, other_client]
+
+    rows = ethernet_sightings.ethernet_sighting_rows(None, history)
+
+    assert rows == [
+        {**sighting, "ip": None, "hostname": None, "vendor": None}
+        for sighting in [latest, other_port, other_ap, other_client]
+    ]
+    assert history == [first, other_port, latest, repeated, other_ap, other_client]
+
+
 def test_ethernet_sightings_are_retained_across_reload_with_both_limits() -> None:
     class MemoryStore:
         saved = "null"

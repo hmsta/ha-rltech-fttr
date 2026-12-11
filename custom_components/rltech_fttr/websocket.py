@@ -266,7 +266,7 @@ async def websocket_get_ethernet_sightings(
     connection: websocket_api.ActiveConnection,
     msg: dict,
 ) -> None:
-    """Return the retained Ethernet port reports for one OLT entry."""
+    """Return the latest Ethernet sighting at each client location for one OLT entry."""
     coordinator = hass.data.get(DOMAIN, {}).get(msg["entry_id"])
     if coordinator is None:
         connection.send_error(msg["id"], "not_found", "Unknown RLTech FTTR config entry")

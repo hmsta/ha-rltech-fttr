@@ -36,9 +36,23 @@ class EthernetSighting(TypedDict):
 def ethernet_sighting_rows(
     hass: HomeAssistant, sightings: list[EthernetSighting],
 ) -> list[dict[str, Any]]:
-    """Attach current DHCP and vendor information to retained reports for display."""
+    """Return the latest retained report per client location with current metadata."""
     if not sightings:
         return []
+    latest_by_location: dict[tuple[str, str, int], EthernetSighting] = {}
+    for sighting in sightings:
+        client_mac = sighting["mac"]
+        ap_mac = sighting["ap_mac"]
+        location = (
+            normalize_lookup_mac(client_mac) or client_mac,
+            normalize_lookup_mac(ap_mac) or ap_mac,
+            sighting["port"],
+        )
+        previous = latest_by_location.get(location)
+        if previous is None or sighting["seen_at"] > previous["seen_at"]:
+            latest_by_location[location] = sighting
+    latest_sightings = latest_by_location.values()
+
     try:
         dhcp_by_mac = {
             mac: address
@@ -50,14 +64,14 @@ def ethernet_sighting_rows(
         dhcp_by_mac = {}
 
     clients: dict[str, dict[str, str | None]] = {}
-    for client_mac in dict.fromkeys(sighting["mac"] for sighting in sightings):
+    for client_mac in dict.fromkeys(sighting["mac"] for sighting in latest_sightings):
         address = dhcp_by_mac.get(normalize_lookup_mac(client_mac) or "", {})
         clients[client_mac] = {
             "ip": address.get("ip") or None,
             "hostname": clean_hostname(address.get("hostname")),
             "vendor": lookup_mac_vendor(client_mac),
         }
-    return [{**sighting, **clients[sighting["mac"]]} for sighting in sightings]
+    return [{**sighting, **clients[sighting["mac"]]} for sighting in latest_sightings]
 
 
 class EthernetSightings:

@@ -263,11 +263,11 @@ The card shows the client MAC, IP, hostname, vendor, reporting AP, LAN port,
 and the time Home Assistant received the report. IP and hostname come from
 Home Assistant's DHCP discovery cache, and vendor comes from the local OUI
 database. Missing values are left blank. You can search by MAC, IP, hostname,
-vendor, or AP and sort by selecting a column header. Each sighting records
-where the client was observed at that time. The history survives Home Assistant
-restarts and keeps up to 1,000
-sightings from the last seven days per entry. Set `entry_id` if you have
-multiple RLTech FTTR entries.
+vendor, or AP and sort by selecting a column header. Each row shows the latest
+sighting for a client MAC on a specific AP and LAN port. A client seen on
+multiple ports or APs can appear in separate rows. The history survives Home
+Assistant restarts and keeps up to 1,000 reports from the last seven days per
+entry. Set `entry_id` if you have multiple RLTech FTTR entries.
 
 ## Station table card
 

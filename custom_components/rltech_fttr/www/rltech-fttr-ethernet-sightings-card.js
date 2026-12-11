@@ -197,7 +197,7 @@ class RltechFttrEthernetSightingsCard extends HTMLElement {
     const status = this.shadowRoot.getElementById("status");
     status.textContent = result.total === 0
       ? (result.mqtt_enabled ? "No Ethernet sightings yet." : "Enable MQTT to record Ethernet sightings.")
-      : `${result.filtered} of ${result.total} sightings`;
+      : `${result.filtered} of ${result.total} client locations`;
     const format = new Intl.DateTimeFormat(this._hass.locale?.language, {
       dateStyle: "short", timeStyle: "medium",
     });
