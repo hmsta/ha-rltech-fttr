@@ -102,6 +102,7 @@ class RltechApDetail:
 
     mac: str | None = None
     last_update: datetime | None = None
+    mqtt_heartbeat_at: datetime | None = None
     ip: str | None = None
     model: str | None = None
     version: str | None = None
@@ -276,6 +277,15 @@ class RltechData:
     last_success_80: datetime | None = None
     poll_duration_ms: int | None = None
     onu_by_serial: dict[str, RltechApDetail] = field(default_factory=dict)
+    ap_states: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def online_ap_count(self) -> int:
+        """Count APs using verified reachability when it is enabled."""
+        return sum(
+            self.ap_states.get(mac, "online" if ap.online else "offline") == "online"
+            for mac, ap in self.aps.items()
+        )
 
     def onu_only_serials(self) -> set[str]:
         """Return port-80 serials without a matching AP inventory record."""

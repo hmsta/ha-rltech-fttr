@@ -241,7 +241,13 @@ MQTT is optional. It complements HTTP polling and does not replace it.
   LAN/LAN-PON status, and ONU optical TX/RX.
 - MQTT can make station rows fresher between HTTP polls.
 - MQTT can update known AP associated-client count, CPU usage, CPU temperature,
-  memory usage, flash usage, last boot, and online state.
+  memory usage, flash usage, and last boot.
+- With MQTT enabled, a managed AP is **Online** when its last `XReport_ExtendInfo`
+  heartbeat is less than three minutes old. Without a fresh heartbeat, the
+  AP shows **Link up** if its ONU is registered, **Offline** if its ONU is down,
+  or **Unknown** if there is no fresh ONU reading. ONU readings expire after
+  three minutes or two polling intervals, whichever is longer.
+  The AP's Online sensor reports `online`, `link_up`, `offline`, or `unknown`.
 - AP discovery still comes from HTTP. Ethernet sightings can show the reporting
   AP's MAC before an AP name is available.
 - The Lovelace cards do not redraw on every MQTT message. The station card can

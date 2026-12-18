@@ -107,7 +107,7 @@ class RltechFttrApTableCard extends HTMLElement {
       ["alias", "Alias", (row) => this._escape(row.alias || row.mac), (row) => row.alias || row.mac],
       ["mac", "MAC"],
       ["ip", "IP"],
-      ["online", "State", (row) => this._stateCell(row), (row) => (row.online ? "online" : "offline"), "online"],
+      ["online", "State", (row) => this._stateCell(row), (row) => this._stateOrder(row), "online"],
       ["model", "Model"],
       ["version", "Version"],
       ["profile", "Profile", null, null, "profile"],
@@ -520,7 +520,7 @@ class RltechFttrApTableCard extends HTMLElement {
           return false;
         }
         if (this._filters.state) {
-          const state = row.online ? "online" : "offline";
+          const state = this._rowState(row);
           if (state !== this._filters.state) {
             return false;
           }
@@ -568,6 +568,8 @@ class RltechFttrApTableCard extends HTMLElement {
               <option value="">State</option>
               <option value="online">Online</option>
               <option value="offline">Offline</option>
+              <option value="link_up">Link up</option>
+              <option value="unknown">Unknown</option>
             </select>
             <select id="profile"></select>
             <select id="model"></select>
@@ -735,6 +737,10 @@ class RltechFttrApTableCard extends HTMLElement {
         .offline {
           background: rgba(207, 34, 46, 0.12);
           color: #cf222e;
+        }
+        .unknown {
+          background: var(--divider-color, rgba(128, 128, 128, 0.15));
+          color: var(--secondary-text-color);
         }
         .empty {
           color: var(--secondary-text-color);
@@ -1248,14 +1254,28 @@ class RltechFttrApTableCard extends HTMLElement {
     return `<span class="bssid-value" title="${text}">${text}</span>`;
   }
 
-  _stateCell(row) {
+  _rowState(row) {
+    if (row.state) return row.state;
     if (row.online === true) {
-      return '<span class="state online">Online</span>';
+      return "online";
     }
     if (String(row.onu_status ?? "").trim().toLowerCase() === "online") {
-      return '<span class="state link-up">Link up</span>';
+      return "link_up";
     }
-    return '<span class="state offline">Offline</span>';
+    return "offline";
+  }
+
+  _stateOrder(row) {
+    return ["offline", "link_up", "unknown", "online"].indexOf(this._rowState(row));
+  }
+
+  _stateCell(row) {
+    switch (this._rowState(row)) {
+      case "online": return '<span class="state online">Online</span>';
+      case "link_up": return '<span class="state link-up">Link up</span>';
+      case "offline": return '<span class="state offline">Offline</span>';
+      default: return '<span class="state unknown">Unknown</span>';
+    }
   }
 
   _uplinkLabel(row) {

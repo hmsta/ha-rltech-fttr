@@ -1463,6 +1463,52 @@ def test_mqtt_ap_health_updates_known_ap_only_and_stabilizes_boot_time() -> None
     assert mqtt.merge_ap_health_update(data, unknown, now=now) is data
 
 
+@pytest.mark.parametrize(
+    ("onu_status", "onu_age", "expected"),
+    [("online", 60, "link_up"), ("offline", 60, "offline"),
+     ("online", 180, "unknown"), (None, None, "unknown")],
+)
+def test_ap_heartbeat_timeout_uses_only_fresh_onu_status(onu_status, onu_age, expected) -> None:
+    now = datetime.now(UTC)
+    mac, serial = "44:95:3B:B8:DD:A0", "RLGM3BB8DDA0"
+    onu = {} if onu_age is None else {
+        serial: models.RltechApDetail(
+            onu_status=onu_status, last_update=now - timedelta(seconds=onu_age),
+        )
+    }
+    data = models.RltechData(
+        aps={mac: models.RltechAp(mac=mac, sn=serial, online=True)},
+        ap_details={mac: models.RltechApDetail(mqtt_heartbeat_at=now - timedelta(minutes=3))},
+        onu_by_serial=onu,
+    )
+
+    expired = ap_inventory.update_ap_reachability(data, now=now, scan_interval=60)
+    assert expired.ap_states == {mac: expected}
+    assert expired.aps[mac].online is True  # Model the controller's stale online flag.
+    assert expired.online_ap_count == 0
+    assert ap_inventory.ap_rows(expired)[0]["state"] == expected
+
+    heartbeat = mqtt.merge_ap_health_update(expired, mqtt.MqttApHealthUpdate(mac=mac), now=now)
+    recovered = ap_inventory.update_ap_reachability(heartbeat, now=now, scan_interval=60)
+    assert recovered.ap_states == {mac: "online"}
+    assert recovered.online_ap_count == 1
+
+
+def test_ap_mqtt_offline_invalidates_heartbeat_through_an_in_flight_poll() -> None:
+    now = datetime.now(UTC)
+    mac, serial = "44:95:3B:B8:DD:A0", "RLGM3BB8DDA0"
+    data = models.RltechData(
+        aps={mac: models.RltechAp(mac=mac, sn=serial, online=True)},
+        onu_by_serial={serial: models.RltechApDetail(onu_status="online", last_update=now)},
+    )
+    heartbeat = mqtt.merge_ap_health_update(data, mqtt.MqttApHealthUpdate(mac=mac), now=now)
+    offline = mqtt.merge_ap_status_update(heartbeat, mqtt.MqttApStatusUpdate(mac=mac, online=False))
+    merged = mqtt.preserve_live_overlay(offline, heartbeat, heartbeat)
+    state = ap_inventory.update_ap_reachability(merged, now=now, scan_interval=60)
+    assert state.ap_details[mac].mqtt_heartbeat_at is None
+    assert state.ap_states == {mac: "link_up"}
+
+
 def test_mqtt_ap_bssid_lists_take_precedence_over_primary_addresses() -> None:
     update = mqtt.parse_ap_health({
         "Send": "44953BB8DCD0",

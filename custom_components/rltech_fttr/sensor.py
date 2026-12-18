@@ -102,7 +102,7 @@ CONTROLLER_SENSORS = (
         translation_key="online_ap_count",
         icon="mdi:wifi-check",
         state_class=SensorStateClass.MEASUREMENT,
-        value_fn=lambda data: sum(1 for ap in data.aps.values() if ap.online),
+        value_fn=lambda data: data.online_ap_count,
     ),
     RltechSensorDescription(
         key="reported_station_count",
@@ -875,7 +875,13 @@ class RltechApSensor(RltechEntity, SensorEntity):
     @property
     def native_value(self) -> int | float | str | None:
         ap = self._ap
-        return self.entity_description.value_fn(ap) if ap else None
+        if ap is None:
+            return None
+        if self.entity_description.key == "online":
+            state = self.coordinator.data.ap_states.get(ap.mac)
+            if state is not None:
+                return None if state == "unknown" else state
+        return self.entity_description.value_fn(ap)
 
     @property
     def extra_state_attributes(self) -> dict[str, str | int | None]:

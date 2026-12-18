@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+from datetime import datetime, timedelta
 from typing import Any
 
 from .models import (
@@ -12,6 +14,38 @@ from .models import (
     count_ap_serials,
     normalize_sn,
 )
+
+AP_HEARTBEAT_TIMEOUT = timedelta(minutes=3)
+AP_STATE_ORDER = {"offline": 0, "link_up": 1, "unknown": 2, "online": 3}
+
+
+def _onu_link_state(detail: RltechApDetail | None) -> str:
+    status = (detail.onu_status or "").strip().casefold() if detail else ""
+    if status == "online":
+        return "link_up"
+    if status == "offline":
+        return "offline"
+    return "unknown"
+
+
+def update_ap_reachability(
+    data: RltechData, *, now: datetime, scan_interval: int,
+) -> RltechData:
+    """Resolve MQTT-enabled AP status independently of the reported AP online bit."""
+    onu_timeout = max(AP_HEARTBEAT_TIMEOUT, timedelta(seconds=scan_interval * 2))
+    states = {}
+    for mac, ap in data.aps.items():
+        health = data.ap_details.get(mac)
+        heartbeat = health.mqtt_heartbeat_at if health else None
+        if heartbeat is not None and now - heartbeat < AP_HEARTBEAT_TIMEOUT:
+            states[mac] = "online"
+            continue
+        onu = data.onu_for_ap(ap)
+        if onu is not None and onu.last_update is not None and now - onu.last_update < onu_timeout:
+            states[mac] = _onu_link_state(onu)
+        else:
+            states[mac] = "unknown"
+    return replace(data, ap_states=states) if states != data.ap_states else data
 
 
 def _detail_fields(
@@ -88,6 +122,10 @@ def ap_rows(
         )
         if (serial := normalize_sn(ap.sn)) is None or counts[serial] == 1
     ]
+    for row in rows:
+        state = data.ap_states.get(row["mac"])
+        if state is not None:
+            row["state"] = state
     for serial in sorted(data.onu_only_serials()):
         info = (registry_info or {}).get(serial, {})
         rows.append({

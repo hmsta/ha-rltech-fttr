@@ -430,6 +430,7 @@ def merge_ap_health_update(
     details[update.mac] = replace(
         previous or RltechApDetail(mac=update.mac),
         last_update=now,
+        mqtt_heartbeat_at=now,
         mac=update.mac,
         pon_sn=update.pon_sn or (previous.pon_sn if previous else None),
         sys_duration=(
@@ -510,6 +511,11 @@ def merge_ap_status_update(
     aps[mac] = replace(ap, **updates)
     merged = replace(data, aps=aps)
     if update.online is False:
+        detail = merged.ap_details.get(mac)
+        if detail is not None and detail.mqtt_heartbeat_at is not None:
+            details = dict(merged.ap_details)
+            details[mac] = replace(detail, mqtt_heartbeat_at=None)
+            merged = replace(merged, ap_details=details)
         merged = clear_offline_ap_mqtt_health(merged)
     if aps[mac] == ap and merged.ap_details is data.ap_details:
         return data
@@ -643,6 +649,7 @@ def _preserve_live_ap_detail_fields(
             continue
         details[mac] = replace(
             fresh_detail,
+            mqtt_heartbeat_at=current_detail.mqtt_heartbeat_at,
             sys_duration=(
                 current_detail.sys_duration
                 if current_detail.sys_duration is not None

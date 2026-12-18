@@ -97,7 +97,7 @@ async def async_get_config_entry_diagnostics(
                     or onu.optical_tx_power is None
                 )
             ),
-            "online_ap_count": sum(1 for ap in data.aps.values() if ap.online),
+            "online_ap_count": data.online_ap_count,
             "station_count": len(data.stations),
             "station_stale_after": entry.data.get(CONF_STATION_STALE_AFTER),
             "station_active_count": sum(

@@ -22,6 +22,7 @@ from homeassistant.helpers.update_coordinator import UpdateFailed
 from homeassistant.util import dt as dt_util
 
 from .api import AccountBusyError, AuthenticationError, RltechClient
+from .ap_inventory import update_ap_reachability
 from .ap_ip_ownership import ApIpOwnershipTracker
 from .backup import RltechBackup
 from .const import (
@@ -180,7 +181,7 @@ class RltechCoordinator(DataUpdateCoordinator[RltechData]):
         except AccountBusyError as err:
             _LOGGER.warning("RLTech Web UI account is already in use: %s", err)
             if self._last_data is not None:
-                data = self._age_stations(self._last_data, now)
+                data = self._with_ap_reachability(self._age_stations(self._last_data, now), now)
                 self._last_data = data
                 return data
             raise UpdateFailed("RLTech Web UI account is already in use") from err
@@ -220,6 +221,7 @@ class RltechCoordinator(DataUpdateCoordinator[RltechData]):
                 protected_fields=live_ap_fields,
             )
         data = self._ap_ip_ownership.apply(data)
+        data = self._with_ap_reachability(data, dt_util.utcnow())
         self._sync_ap_ip_conflict_issues(data)
         sync_olt_device_metadata(
             dr.async_get(self.hass),
@@ -268,19 +270,22 @@ class RltechCoordinator(DataUpdateCoordinator[RltechData]):
 
     @callback
     def _async_expire_inventory(self, now: datetime) -> None:
-        """Age station rows and prune Ethernet history even when sources are quiet."""
+        """Expire AP and station observations even when sources are quiet."""
         self.ethernet_sightings.async_prune(now)
         if self._last_data is None:
             return
         data = self._age_stations(self._last_data, now)
+        stations_changed = data is not self._last_data
+        data = self._with_ap_reachability(data, now)
         if data is self._last_data:
             return
         self._async_set_live_overlay_data(data)
-        async_dispatcher_send(
-            self.hass,
-            f"{SIGNAL_STATIONS_CHANGED}_{self.config_entry.entry_id}",
-            now,
-        )
+        if stations_changed:
+            async_dispatcher_send(
+                self.hass,
+                f"{SIGNAL_STATIONS_CHANGED}_{self.config_entry.entry_id}",
+                now,
+            )
 
     def async_apply_mqtt_update(
         self,
@@ -366,6 +371,8 @@ class RltechCoordinator(DataUpdateCoordinator[RltechData]):
             return
         if data is self._last_data:
             return
+        if cmd != "XReport_StaList":
+            data = self._with_ap_reachability(data, now)
         self._async_set_live_overlay_data(data)
         if cmd == "XReport_StaList":
             async_dispatcher_send(
@@ -436,6 +443,14 @@ class RltechCoordinator(DataUpdateCoordinator[RltechData]):
             self.hass, self.config_entry.entry_id
         ) - active_issue_ids:
             ir.async_delete_issue(self.hass, DOMAIN, issue_id)
+
+    def _with_ap_reachability(self, data: RltechData, now: datetime) -> RltechData:
+        if not self.mqtt_stats.enabled:
+            return data
+        return update_ap_reachability(
+            data, now=now,
+            scan_interval=self.config_entry.data.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL),
+        )
 
     def _record_mqtt_ap_field(self, mac: str, field: str, now: datetime) -> None:
         """Remember when MQTT last supplied one authoritative AP field."""

@@ -16,7 +16,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN, SIGNAL_STATIONS_CHANGED
-from .ap_inventory import ap_rows
+from .ap_inventory import AP_STATE_ORDER, ap_rows
 from .ethernet_sightings import ethernet_sighting_rows
 from .identifiers import (
     AP_SENSOR_KEYS,
@@ -224,16 +224,13 @@ async def websocket_get_access_points(
             "uplink": ("Uplink", _uplink_label),
         },
         filter_predicates={
-            "state": lambda row, value: (
-                "online" if row.get("online") else "offline"
-            )
-            == value,
+            "state": lambda row, value: _ap_row_state(row) == value,
             "profile": lambda row, value: row.get("profile") == value,
             "model": lambda row, value: row.get("model") == value,
             "uplink": lambda row, value: _uplink_label(row) == value,
         },
         sort_values={
-            "online": lambda row: 1 if row.get("online") else 0,
+            "online": lambda row: AP_STATE_ORDER[_ap_row_state(row)],
             "uplink_label": _uplink_label,
         },
     )
@@ -446,6 +443,17 @@ def _uplink_label(row: dict[str, Any]) -> str:
     if uplink == 2:
         return f"LAN-PON{port}"
     return f"Uplink {uplink}{port}"
+
+
+def _ap_row_state(row: dict[str, Any]) -> str:
+    """Return the badge value used by the AP table and its filters."""
+    if state := row.get("state"):
+        return state
+    if row.get("online") is True:
+        return "online"
+    if (row.get("onu_status") or "").strip().casefold() == "online":
+        return "link_up"
+    return "offline"
 
 
 def _ap_registry_info(
