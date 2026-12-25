@@ -2390,9 +2390,12 @@ def test_standalone_onu_conflicts_and_failed_source_keep_safe_owner() -> None:
             {}, candidates, previous, now=now, successful_hosts=set(hosts),
         )
 
-    assert not merge({sn: [online, other], **invalid})
-    assert not merge({sn: [replace(online, onu_status="offline"),
-                           replace(other, onu_status="offline")]})
+    for status in ("online", "offline"):
+        rows = [replace(row, onu_status=status) for row in (online, other)]
+        first = merge({sn: rows, **invalid})
+        assert set(first) == {sn}
+        assert first == merge({sn: rows[::-1]})
+        assert first[sn].onu_status == status
     discovered = merge({sn: [online, replace(other, onu_status="offline")]})
     assert discovered == {sn: replace(online, last_update=now)}
     previous = models.RltechData(onu_by_serial=discovered)
@@ -2401,8 +2404,16 @@ def test_standalone_onu_conflicts_and_failed_source_keep_safe_owner() -> None:
         {sn: [replace(other, onu_status="offline")]},
         previous=previous, hosts=("slave",),
     ) == discovered
+    stale = replace(other, onu_status="offline", interface="0/1/2", reg_off_time=now)
+    assert merge(
+        {sn: [stale, replace(stale, interface="0/2/7")]},
+        previous=previous, hosts=("slave",),
+    ) == discovered
     assert merge({sn: [other]}, previous=previous, hosts=("slave",))[sn].source_host == "slave"
-    assert merge({sn: [online, other]}, previous=previous) == discovered
+    for owner in (online, other):
+        prior = models.RltechData(onu_by_serial={sn: owner})
+        selected = merge({sn: [online, other]}, previous=prior)[sn]
+        assert selected == replace(owner, last_update=now)
     assert not merge({}, previous=previous)
 
 
@@ -2415,10 +2426,19 @@ def test_two_onu_interfaces_on_same_olt_are_not_silently_overwritten() -> None:
     )
     now = datetime(2026, 8, 21, tzinfo=UTC)
     assert len(details[sn]) == 2
-    assert not api._merge_legacy_onu_readings(
+    tied = api._merge_legacy_onu_readings(
         {}, details, None, now=now, successful_hosts={"olt"},
     )
     old_interface, new_interface = details[sn]
+    assert set(tied) == {sn}
+    assert tied == api._merge_legacy_onu_readings(
+        {}, {sn: [new_interface, old_interface]}, None, now=now, successful_hosts={"olt"},
+    )
+    for owner in details[sn]:
+        prior = models.RltechData(onu_by_serial={sn: owner})
+        assert api._merge_legacy_onu_readings(
+            {}, details, prior, now=now, successful_hosts={"olt"},
+        )[sn].interface == owner.interface
     readings = api._merge_legacy_onu_readings(
         {}, {sn: [replace(old_interface, onu_status="offline"), new_interface]},
         None, now=now, successful_hosts={"olt"},
@@ -2448,7 +2468,89 @@ def test_port80_pagination_retains_conflicting_observations_but_dedupes_same_int
         )
 
     assert asyncio.run(replay([first, second, ""]))[sn].optical_rx_power == -16.4
-    assert not asyncio.run(replay([first, second + conflict, ""]))
+    selected = asyncio.run(replay([first, second + conflict, ""]))
+    assert set(selected) == {sn}
+    assert selected == asyncio.run(replay([conflict, first, second, ""]))
+
+
+@pytest.mark.parametrize("startup", ["running", "restart", "restart_80_first"])
+@pytest.mark.parametrize("reverse_pages", [False, True])
+def test_moved_ap_power_loss_uses_latest_offline_registration(startup, reverse_pages):
+    """An old PON registration must not freeze a moved AP's optical readings."""
+    sn = "RLGMFE1A66B0"
+    ap = models.RltechAp(mac="E0:21:FE:1A:66:B0", sn=sn, online=False)
+    now = datetime(2026, 12, 25, 19, 16, 56, tzinfo=UTC)
+    previous = None
+    if startup == "running":
+        previous = models.RltechData(
+            aps={ap.mac: replace(ap, online=True)},
+            onu_by_serial={sn: models.RltechApDetail(
+                sn=sn, source_host="olt", interface="0/1/14", onu_status="online",
+                last_update=datetime(2026, 12, 25, 18, 38, 17, tzinfo=UTC),
+                optical_rx_power=-16.51, optical_tx_power=2.41,
+            )},
+        )
+    pages = [
+        'R("0/1/14","RLGM-FE1A66B0","Fri Dec 25 18:39:14 2026","N/A","offline","0","","3");',
+        'R("0/2/15","RLGM-FE1A66B0","Sat Dec 12 13:37:11 2026","N/A","offline","0","","3");',
+    ]
+    if reverse_pages:
+        pages.reverse()
+    client = api.RltechClient("http://olt:8080", "u", "p", legacy_base_urls=["http://olt"])
+
+    async def fetch_html(*args):
+        return pages.pop(0) if pages else ""
+
+    client.legacy_fetch_html = fetch_html
+    observations = asyncio.run(client._fetch_legacy_onu_details(None, "http://olt", 1))
+    if startup == "restart_80_first":
+        initial = api._merge_legacy_onu_readings(
+            {}, observations, None, now=now, successful_hosts={"olt"},
+        )
+        previous = models.RltechData(onu_by_serial=initial)
+        [onu] = ap_inventory.ap_rows(previous)
+        assert onu["hardware_id"] == sn
+        assert onu["interface"] == "0/1/14"
+        assert onu["onu_status"] == "offline"
+        now += timedelta(minutes=1)
+    readings = api._merge_legacy_onu_readings(
+        {ap.mac: ap}, observations, previous, now=now, successful_hosts={"olt"},
+    )
+    assert set(readings) == {sn}
+    assert readings[sn].last_update == now
+    assert readings[sn].reg_off_time == datetime(2026, 12, 25, 18, 39, 14, tzinfo=UTC)
+    data = models.RltechData(aps={ap.mac: ap}, onu_by_serial=readings)
+    data = ap_inventory.update_ap_reachability(data, now=now, scan_interval=60)
+    [row] = ap_inventory.ap_rows(data)
+    assert row["hardware_id"] == sn
+    assert row["state"] == row["onu_status"] == "offline"
+    assert row["last_down_cause"] == "dying_gasp"
+    assert row["interface"] == "0/1/14"
+    assert row["optical_rx_power"] is row["optical_tx_power"] is None
+
+
+@pytest.mark.parametrize("status", ["online", "offline"])
+def test_duplicate_onu_across_olts_prefers_online_then_latest_time(status):
+    sn = "RLGMFE1A66B0"
+    now = datetime(2026, 12, 25, 19, tzinfo=UTC)
+    old = models.RltechApDetail(
+        sn=sn, source_host="olt", interface="0/1/14", onu_status=status,
+        reg_off_time=now - timedelta(days=13),
+    )
+    new = replace(old, source_host="slave", reg_off_time=now - timedelta(minutes=5))
+    previous = models.RltechData(onu_by_serial={sn: old})
+
+    def merge(rows):
+        return api._merge_legacy_onu_readings(
+            {}, {sn: rows}, previous, now=now, successful_hosts={"olt", "slave"},
+        )[sn]
+
+    for older in (old, replace(old, reg_off_time=None)):
+        assert merge([new, older]) == merge([older, new]) == replace(new, last_update=now)
+    tied = replace(new, reg_off_time=old.reg_off_time)
+    assert merge([tied, old]) == replace(old, last_update=now)
+    online = replace(old, onu_status="online")
+    assert merge([online, replace(new, onu_status="offline")]) == replace(online, last_update=now)
 
 
 def test_ap_serial_binding_survives_mac_changes_and_rejects_ambiguous_claims() -> None:

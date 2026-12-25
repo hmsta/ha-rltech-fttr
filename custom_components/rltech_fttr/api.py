@@ -995,6 +995,22 @@ def normalize_snapshot(
     )
 
 
+def _onu_registration_priority(
+    detail: RltechApDetail, previous: RltechApDetail | None,
+) -> tuple[int, datetime, bool, str, str]:
+    """Prefer a live registration, then the most recent event across PON ports."""
+    status = (detail.onu_status or "").strip().casefold()
+    return (
+        {"online": 2, "offline": 1}.get(status, 0),
+        detail.reg_off_time or datetime.min.replace(tzinfo=UTC),
+        previous is not None
+        and detail.source_host == previous.source_host
+        and detail.interface == previous.interface,
+        detail.source_host or "",
+        detail.interface or "",
+    )
+
+
 def _merge_legacy_onu_readings(
     aps: dict[str, RltechAp],
     details_by_sn: dict[str, list[RltechApDetail]],
@@ -1016,24 +1032,22 @@ def _merge_legacy_onu_readings(
         candidates = {
             (detail.source_host, detail.interface): detail for detail in observations
         }
-        online = [
-            detail for detail in candidates.values()
-            if (detail.onu_status or "").casefold() == "online"
-        ]
+        if not candidates:
+            continue
         previous_detail = previous_details.get(sn)
-        if len(candidates) == 1 or len(online) == 1:
-            candidate = online[0] if online else next(iter(candidates.values()))
-            if (
-                previous_detail is not None
-                and previous_detail.source_host != candidate.source_host
-                and previous_detail.source_host not in successful_hosts
-                and not online
-            ):
-                # An offline record on another OLT cannot establish a move.
-                continue
-            readings[sn] = replace(candidate, last_update=now)
-        elif previous_detail is not None:
-            readings[sn] = previous_detail
+        candidate = max(
+            candidates.values(),
+            key=lambda detail: _onu_registration_priority(detail, previous_detail),
+        )
+        if (
+            previous_detail is not None
+            and previous_detail.source_host != candidate.source_host
+            and previous_detail.source_host not in successful_hosts
+            and (candidate.onu_status or "").strip().casefold() != "online"
+        ):
+            # An offline record on another OLT cannot establish a move.
+            continue
+        readings[sn] = replace(candidate, last_update=now)
     return readings
 
 
