@@ -295,6 +295,12 @@ changed in the card's table options menu. By default those UI preferences are
 remembered in the current browser's local storage. On phone-sized screens the
 card switches from a wide table to a compact row layout using `mobile_columns`.
 
+**AP IP** (`ap_ip`) is available in **More** and the column picker. It is
+hidden by default on desktop and mobile. Each table refresh looks up the AP's
+management address by AP MAC. The field stays blank if the AP or its address
+is missing or multiple online APs claim the address. The **IP** column
+continues to show the station's own address.
+
 ### Optional station actions
 
 Use `station_actions` to add buttons to **More** on desktop and mobile. Each
@@ -312,9 +318,9 @@ station_actions:
     active_only: true
     confirmation: true
     fields:
-      entry_id: entry_id
       station_mac: mac
-      expected_ap_mac: ap_mac
+      ap_mac: ap_mac
+      ap_ip: ap_ip
   - label: Log station
     action: logbook.log
     data:
@@ -326,7 +332,7 @@ station_actions:
 - `label` and `action` are required. Buttons appear only for registered actions.
 - `fields` maps each action input on the left to a station field on the right.
   Use `entry_id` for the resolved RLTech config entry. Other available values
-  include `mac`, `ip`, `hostname`, `vendor`, `ssid`, `ap_mac`, `ap_alias`, `vlan`,
+  include `mac`, `ip`, `hostname`, `vendor`, `ssid`, `ap_mac`, `ap_ip`, `ap_alias`, `vlan`,
   `band`, `channel`, `rssi` and `reported_online`. The button is hidden if a
   requested field is missing or empty.
 - `data` supplies fixed inputs. Mapped fields take precedence. Use `target`
@@ -338,7 +344,8 @@ station_actions:
 
 The card checks the latest displayed row again before calling the action.
 For operations such as disconnecting a client, the receiving integration
-should verify that the station is still associated with the expected AP.
+should verify that the IP still belongs to the expected AP and the station
+is still associated with it.
 
 ## AP table card
 

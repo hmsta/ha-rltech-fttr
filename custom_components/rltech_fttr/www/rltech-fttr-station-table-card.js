@@ -155,6 +155,7 @@ class RltechFttrStationTableCard extends HTMLElement {
       ["first_seen", "First seen", (row) => this._escape(this._formatLastSeen(row.first_seen)), (row) => row.first_seen],
       ["last_seen", "Last seen", (row) => this._escape(this._formatLastSeen(row.last_seen)), (row) => row.last_seen],
       ["ap_mac", "AP MAC"],
+      ["ap_ip", "AP IP"],
       ["total_count", "Traffic", (row) => this._escape(this._formatTraffic(row.total_count)), (row) => row.total_count],
     ].map(([key, label, render, sort]) => ({
       key,

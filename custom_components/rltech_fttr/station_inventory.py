@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from typing import Any
 
 from .models import RltechData, RltechStation
 
 
-def station_to_row(station: RltechStation) -> dict[str, Any]:
+def station_to_row(
+    station: RltechStation, *, ap_ip: str | None = None,
+) -> dict[str, Any]:
     """Return one station row for UI/service use."""
     return {
         "mac": station.mac,
@@ -16,6 +19,7 @@ def station_to_row(station: RltechStation) -> dict[str, Any]:
         "vendor": station.vendor,
         "ssid": station.ssid,
         "ap_mac": station.ap_mac,
+        "ap_ip": ap_ip,
         "ap_alias": station.ap_alias,
         "rssi": station.rssi,
         "band": station.band,
@@ -35,11 +39,15 @@ def station_to_row(station: RltechStation) -> dict[str, Any]:
     }
 
 
-def station_rows(data: RltechData | None) -> list[dict[str, Any]]:
-    """Return stable, sorted station rows from coordinator data."""
+def station_rows(
+    data: RltechData | None, *, conflicted_ips: Collection[str] = (),
+) -> list[dict[str, Any]]:
+    """Resolve AP management addresses from current inventory at request time."""
     if data is None:
         return []
-    return [
-        station_to_row(station)
-        for station in sorted(data.stations.values(), key=lambda item: item.mac)
-    ]
+    rows = []
+    for station in sorted(data.stations.values(), key=lambda item: item.mac):
+        ap = data.aps.get(station.ap_mac) if station.ap_mac else None
+        ap_ip = ap.ip if ap and ap.ip and ap.ip not in conflicted_ips else None
+        rows.append(station_to_row(station, ap_ip=ap_ip))
+    return rows

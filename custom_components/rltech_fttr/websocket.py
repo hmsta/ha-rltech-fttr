@@ -93,7 +93,7 @@ async def websocket_get_stations(
         )
         return
 
-    rows = station_rows(coordinator.data)
+    rows = station_rows(coordinator.data, conflicted_ips=coordinator.conflicted_ap_ips)
     result = _table_result(
         rows,
         search=msg["search"],

@@ -381,6 +381,11 @@ class RltechCoordinator(DataUpdateCoordinator[RltechData]):
                 now,
             )
 
+    @property
+    def conflicted_ap_ips(self) -> frozenset[str]:
+        """Return management addresses claimed by multiple online APs."""
+        return frozenset(self._ap_ip_ownership.conflicts)
+
     def ap_direct_action_unavailable_reason(self, mac: str) -> str | None:
         """Return why a direct AP action is unsafe, or None when allowed."""
         if self.data is None or (ap := self.data.aps.get(mac)) is None:

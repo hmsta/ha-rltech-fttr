@@ -957,6 +957,7 @@ def test_station_inventory_rows_are_serialized_without_entities() -> None:
             "vendor": None,
             "ssid": "main",
             "ap_mac": "44:95:3B:B8:DC:D0",
+            "ap_ip": None,
             "ap_alias": None,
             "rssi": -55,
             "band": "5 GHz",
@@ -975,6 +976,49 @@ def test_station_inventory_rows_are_serialized_without_entities() -> None:
             "total_count": None,
         }
     ]
+
+
+def test_station_ap_ip_follows_inventory_without_another_station_report() -> None:
+    now = datetime(2026, 12, 25, tzinfo=UTC)
+    ap = models.RltechAp(mac="44:95:3B:B8:DC:D0", ip="192.0.2.10", online=True)
+    station = models.RltechStation(
+        mac="7C:45:D0:4C:17:59", ip="192.0.2.50", ap_mac=ap.mac,
+        reported_online=True, home=True, last_seen=now,
+    )
+    data = models.RltechData(stations={station.mac: station})
+    assert station_inventory.station_rows(data)[0]["ap_ip"] is None
+    for ip in ("192.0.2.10", "192.0.2.11", None):
+        data = replace(data, aps={ap.mac: replace(ap, ip=ip)})
+        [row] = station_inventory.station_rows(data)
+        assert row["ap_ip"] == ip
+        assert row["ip"] == station.ip
+        assert row["ap_mac"] == ap.mac
+
+
+def test_station_ap_ip_hidden_for_both_conflict_participants_until_resolved() -> None:
+    now = datetime(2026, 12, 25, tzinfo=UTC)
+    first = models.RltechAp(mac="44:95:3B:B8:DC:D0", ip="192.0.2.10", online=True)
+    second = replace(first, mac="44:95:3B:B8:DC:E0")
+    stations = {
+        mac: models.RltechStation(
+            mac=mac, ap_mac=ap.mac, reported_online=True, home=True, last_seen=now,
+        )
+        for mac, ap in (("7C:45:D0:4C:17:59", first), ("7C:45:D0:4C:17:60", second))
+    }
+    tracker = ap_ip_ownership.ApIpOwnershipTracker()
+    aps = {first.mac: first, second.mac: second}
+    tracker.observe_http_inventory(aps, now=now)
+    data = tracker.apply(models.RltechData(aps=aps, stations=stations))
+    assert sum(bool(ap.ip) for ap in data.aps.values()) == 1
+    rows = station_inventory.station_rows(data, conflicted_ips=tracker.conflicts)
+    assert [row["ap_ip"] for row in rows] == [None, None]
+
+    tracker.observe_mqtt_status(
+        aps, mac=second.mac, online=True, reported_ip="192.0.2.11",
+        now=now + timedelta(seconds=1),
+    )
+    rows = station_inventory.station_rows(tracker.apply(data), conflicted_ips=tracker.conflicts)
+    assert [row["ap_ip"] for row in rows] == ["192.0.2.10", "192.0.2.11"]
 
 
 def test_dhcp_enrichment_fills_missing_or_junk_station_hostnames() -> None:
