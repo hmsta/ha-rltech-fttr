@@ -3,6 +3,8 @@ class RltechFttrStationTableCard extends HTMLElement {
     super();
     this.attachShadow({ mode: "open" });
     this._rows = [];
+    this._rowsEntryId = "";
+    this._stationActionPending = false;
     this._desktopSearch = "";
     this._mobileSearch = "";
     this._filters = { ssid: "", ap: "", vlan: "", band: "", online: "" };
@@ -39,6 +41,27 @@ class RltechFttrStationTableCard extends HTMLElement {
   }
 
   setConfig(config) {
+    const actions = config.station_actions ?? [];
+    if (!Array.isArray(actions)) {
+      throw new Error("station_actions must be a list.");
+    }
+    for (const item of actions) {
+      if (typeof item?.label !== "string" || !item.label.trim() ||
+          typeof item.action !== "string" || !/^[a-z0-9_]+\.[a-z0-9_]+$/.test(item.action)) {
+        throw new Error("Each station action needs a label and a domain.action name.");
+      }
+      for (const key of ["data", "target", "fields"]) {
+        if (item[key] !== undefined && (!item[key] || typeof item[key] !== "object" || Array.isArray(item[key]))) {
+          throw new Error(`Station action ${key} must be a mapping.`);
+        }
+      }
+      for (const key of ["admin_only", "active_only", "confirmation"]) {
+        if (item[key] !== undefined && typeof item[key] !== "boolean") {
+          throw new Error(`Station action ${key} must be true or false.`);
+        }
+      }
+    }
+    this._closeDialog();
     this._config = {
       page_size: 25,
       mobile_page_size: 10,
@@ -425,6 +448,7 @@ class RltechFttrStationTableCard extends HTMLElement {
         filters: this._filters,
       });
       this._rows = result.stations || [];
+      this._rowsEntryId = entryId;
       this._page = Number(result.page || 0);
       this._totalRows = Number(result.total || 0);
       this._filteredCount = Number(result.filtered || 0);
@@ -1030,7 +1054,96 @@ class RltechFttrStationTableCard extends HTMLElement {
       .filter((col) => col.key !== "details")
       .map((col) => `<div>${this._escape(col.label)}</div><div>${col.render(row)}</div>`)
       .join("");
-    this._showDialog(row.mac || "Station details", `<div class="details">${body}</div>`);
+    const entryId = this._rowsEntryId;
+    const actions = (this._config.station_actions ?? [])
+      .filter((item) => this._stationActionData(item, row, entryId));
+    const panel = actions.length ? '<div class="station-actions"></div>' : "";
+    this._showDialog(row.mac || "Station details", `${panel}<div class="details">${body}</div>`);
+    if (actions.length) {
+      this._renderStationActions(this._activeDialog.querySelector(".station-actions"), actions, row, entryId);
+    }
+  }
+
+  _stationActionData(item, row, entryId) {
+    const [domain, service] = item.action.split(".");
+    const services = this._hass?.services?.[domain];
+    if (!entryId || entryId !== this._rowsEntryId ||
+        entryId !== (this._config.entry_id || this._resolvedEntryId) ||
+        !row?.mac || (item.active_only && !row.reported_online) ||
+        (item.admin_only !== false && !this._hass?.user?.is_admin) ||
+        !services || !Object.hasOwn(services, service)) {
+      return null;
+    }
+    const values = [];
+    for (const [input, field] of Object.entries(item.fields ?? {})) {
+      const value = field === "entry_id" ? entryId : Object.hasOwn(row, field) ? row[field] : null;
+      if (value == null || value === "") {
+        return null;
+      }
+      values.push([input, value]);
+    }
+    return { ...item.data, ...Object.fromEntries(values) };
+  }
+
+  _renderStationActions(panel, actions, row, entryId) {
+    const status = document.createElement("div");
+    status.setAttribute("role", "status");
+    const buttons = document.createElement("div");
+    panel.append(status, buttons);
+    const addButton = (label, onClick) => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = label;
+      button.addEventListener("click", onClick);
+      buttons.append(button);
+    };
+    const run = async (item) => {
+      if (this._stationActionPending || !panel.isConnected) {
+        return;
+      }
+      // The table may have refreshed while the details dialog stayed open.
+      const current = this._rows.find((station) => station.mac === row.mac);
+      const data = this._stationActionData(item, current, entryId);
+      if (!data || current.ap_mac !== row.ap_mac ||
+          Object.values(item.fields ?? {}).some((field) => current[field] !== row[field])) {
+        buttons.replaceChildren();
+        status.textContent = "Station or action changed. Reopen station details.";
+        return;
+      }
+      this._stationActionPending = true;
+      buttons.replaceChildren();
+      status.textContent = `${item.label}…`;
+      try {
+        const [domain, service] = item.action.split(".");
+        await this._hass.callService(domain, service, data, item.target, false);
+        status.textContent = `${item.label} — request sent.`;
+      } catch (err) {
+        status.textContent = `${item.label} failed. ${err?.message || String(err)}`;
+      } finally {
+        this._stationActionPending = false;
+        showButtons();
+      }
+    };
+    const showButtons = () => {
+      buttons.replaceChildren();
+      for (const item of actions) {
+        addButton(item.label, () => {
+          if (item.confirmation === false) {
+            return run(item);
+          }
+          const station = row.hostname ? `${row.hostname} (${row.mac})` : row.mac;
+          const ap = row.ap_alias || row.ap_mac;
+          status.textContent = `${item.label} for ${station}${ap ? ` on ${ap}` : ""}?`;
+          buttons.replaceChildren();
+          addButton("Cancel", () => {
+            status.textContent = "";
+            showButtons();
+          });
+          addButton("Confirm", () => run(item));
+        });
+      }
+    };
+    showButtons();
   }
 
   _clearFilters() {
@@ -1142,6 +1255,28 @@ class RltechFttrStationTableCard extends HTMLElement {
         }
         .dialog-actions {
           margin-top: 10px;
+        }
+        .station-actions {
+          margin-bottom: 14px;
+          overflow-wrap: anywhere;
+        }
+        .station-actions [role="status"]:not(:empty) {
+          margin-bottom: 8px;
+        }
+        .station-actions > div:last-child {
+          display: flex;
+          flex-wrap: wrap;
+          gap: 8px;
+        }
+        .station-actions button {
+          background: var(--secondary-background-color, #eee);
+          border: 1px solid var(--divider-color, #ccc);
+          border-radius: 8px;
+          color: inherit;
+          cursor: pointer;
+          font: inherit;
+          min-height: 44px;
+          padding: 8px 14px;
         }
         .menu-button {
           width: 100%;

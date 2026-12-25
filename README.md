@@ -295,6 +295,51 @@ changed in the card's table options menu. By default those UI preferences are
 remembered in the current browser's local storage. On phone-sized screens the
 card switches from a wide table to a compact row layout using `mobile_columns`.
 
+### Optional station actions
+
+Use `station_actions` to add buttons to **More** on desktop and mobile. Each
+button calls a Home Assistant action supplied by a script or another integration.
+The card adds no buttons by default.
+
+This example assumes a separate integration provides the disconnect action.
+
+```yaml
+type: custom:rltech-fttr-station-table-card
+station_actions:
+  - label: Disconnect station
+    action: rltech_station_control.disconnect_station
+    admin_only: true
+    active_only: true
+    confirmation: true
+    fields:
+      entry_id: entry_id
+      station_mac: mac
+      expected_ap_mac: ap_mac
+  - label: Log station
+    action: logbook.log
+    data:
+      name: Wi-Fi station
+    fields:
+      message: mac
+```
+
+- `label` and `action` are required. Buttons appear only for registered actions.
+- `fields` maps each action input on the left to a station field on the right.
+  Use `entry_id` for the resolved RLTech config entry. Other available values
+  include `mac`, `ip`, `hostname`, `vendor`, `ssid`, `ap_mac`, `ap_alias`, `vlan`,
+  `band`, `channel`, `rssi` and `reported_online`. The button is hidden if a
+  requested field is missing or empty.
+- `data` supplies fixed inputs. Mapped fields take precedence. Use `target`
+  for a fixed Home Assistant action target.
+- `admin_only` defaults to true. The receiving action must enforce permissions
+  itself because this setting only controls the card.
+- `active_only` defaults to false. Set it to true to hide the button on inactive rows.
+- `confirmation` defaults to true and shows the station and AP before sending.
+
+The card checks the latest displayed row again before calling the action.
+For operations such as disconnecting a client, the receiving integration
+should verify that the station is still associated with the expected AP.
+
 ## AP table card
 
 Add an AP inventory card:
