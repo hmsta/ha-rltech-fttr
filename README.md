@@ -184,6 +184,17 @@ AP devices keep their current area.
 - AP rows without an `SN` remain visible in the AP table but do not create Home
   Assistant devices.
 
+The **Last off reason** sensor (`_last_down_cause`) has a boolean `data_fresh`
+attribute. It is true when the integration has accepted a port 80 reading for
+that ONU within the last 180 seconds. A stale reading keeps its last known
+reason with `data_fresh` set to false. MQTT heartbeats do not renew this flag.
+If your polling interval exceeds 180 seconds, the flag can expire between polls.
+
+AP and ONU detail sensors no longer publish a `last_update` attribute on
+every report. Update any automations that read it. For the exact time of the
+last ONU reading, see **ONU update** in the AP table. **Reg/Off Time** and
+**Last boot** still report the actual event times.
+
 ### Wi-Fi Stations
 
 Wi-Fi stations are not created as Home Assistant devices or trackers. They are

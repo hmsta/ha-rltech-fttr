@@ -95,6 +95,9 @@ def device_info_api(request, monkeypatch):
             return owners
 
     class CoordinatorEntity:
+        def __init__(self, coordinator):
+            self.coordinator = coordinator
+
         @classmethod
         def __class_getitem__(cls, _item):
             return cls
@@ -136,6 +139,194 @@ def device_info_api(request, monkeypatch):
         entity=entity, current=current, values=values, devices=devices, owners=owners,
         entry=SimpleNamespace(entry_id=entry_id, data={"base_url": "http://172.20.11.1:8080"}),
     )
+
+
+@pytest.fixture
+def detail_sensors(device_info_api, monkeypatch):
+    """Exercise the integration's sensor properties with a controlled HA clock."""
+    ha = device_info_api
+    ha.now = datetime(2026, 12, 30, 9, tzinfo=UTC)
+    ha.timers = {}
+    ha.unload = []
+    ha.entry.async_on_unload = ha.unload.append
+    listeners = []
+
+    def add_listener(listener):
+        listeners.append(listener)
+        return lambda: listeners.remove(listener)
+
+    def call_later(_hass, delay, callback):
+        ha.timers[callback] = ha.now + timedelta(seconds=delay)
+        return lambda: ha.timers.pop(callback)
+
+    @dataclass(frozen=True, kw_only=True)
+    class Description:
+        key: str
+        translation_key: str
+        icon: str
+        native_unit_of_measurement: str | None = None
+        device_class: str | None = None
+        state_class: str | None = None
+        entity_category: str | None = None
+
+    classes = ("DURATION", "TIMESTAMP", "SIGNAL_STRENGTH", "TEMPERATURE", "VOLTAGE", "CURRENT")
+    modules = {
+        "homeassistant.components.sensor": {
+            "SensorDeviceClass": SimpleNamespace(**{key: key for key in classes}),
+            "SensorEntity": object,
+            "SensorEntityDescription": Description,
+            "SensorStateClass": SimpleNamespace(MEASUREMENT="measurement"),
+        },
+        "homeassistant.const": {
+            "EntityCategory": SimpleNamespace(DIAGNOSTIC="diagnostic"),
+            "UnitOfTime": SimpleNamespace(MILLISECONDS="ms"),
+            "Platform": SimpleNamespace(SENSOR="sensor", BUTTON="button"),
+        },
+        "homeassistant.helpers.dispatcher": {"async_dispatcher_connect": None},
+        "homeassistant.helpers.entity_platform": {"AddEntitiesCallback": object},
+        "homeassistant.helpers.event": {"async_call_later": call_later},
+        "homeassistant.util": {"dt": SimpleNamespace(utcnow=lambda: ha.now)},
+        "custom_components.rltech_fttr.sensor": {},
+    }
+    for name, attributes in modules.items():
+        module = ModuleType(name)
+        vars(module).update(attributes)
+        monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.setattr(sys.modules["homeassistant.core"], "callback", lambda fn: fn, raising=False)
+    load_module("const")
+    ha.sensor = load_module("sensor")
+    ha.coordinator = SimpleNamespace(
+        data=models.RltechData(),
+        child_identities=identifiers.ChildDeviceIdentities("entry", []),
+        async_add_listener=add_listener,
+        async_update_listeners=lambda: [fn() for fn in list(listeners)],
+    )
+
+    def sensors(serial):
+        return {
+            desc.key: ha.sensor.RltechApDetailSensor(ha.entry, ha.coordinator, serial, desc)
+            for desc in ha.sensor.AP_DETAIL_SENSORS
+        }
+
+    ha.sensors = sensors
+    return ha
+
+
+def test_detail_sensor_reports_only_meaningful_changes(detail_sensors):
+    ha = detail_sensors
+    serial, mac = "RLGM3BB8DCD0", "44:95:3B:B8:DC:D0"
+    ap = models.RltechAp(mac=mac, sn=serial, online=True)
+    onu = models.RltechApDetail(
+        sn=serial, source_host="olt", onu_status="online", last_down_cause="none",
+        optical_rx_power=-17.5, optical_tx_power=-1.8, reg_off_time=ha.now,
+    )
+    health = mqtt.MqttApHealthUpdate(
+        mac=mac, uptime=600, cpu_usage=20, cpu_temperature=65,
+        flash_usage=86, memory_usage=30,
+    )
+    sensors = ha.sensors(serial)
+    assert len(sensors) == 11
+    for key, sensor in sensors.items():
+        assert sensor.entity_id == f"sensor.rltech_ap_rlgm3bb8dcd0_{key}"
+        assert sensor._attr_unique_id == f"entry_ap_{serial}_{key}"
+        assert not getattr(sensor, "_attr_force_update", False)
+
+    def report(reading, heartbeat):
+        previous = ha.coordinator.data
+        readings = api._merge_legacy_onu_readings(
+            {mac: ap}, {serial: [reading]}, previous, now=ha.now, successful_hosts={"olt"},
+        )
+        data = replace(previous, aps={mac: ap}, onu_by_serial=readings)
+        ha.coordinator.data = mqtt.merge_ap_health_update(data, heartbeat, now=ha.now)
+        return {
+            key: (sensor.native_value, sensor.extra_state_attributes)
+            for key, sensor in sensors.items()
+        }
+
+    first = report(onu, health)
+    assert first["last_down_cause"] == ("none", {"data_fresh": True})
+    assert all(attrs == {} for key, (_, attrs) in first.items() if key != "last_down_cause")
+    ha.now += timedelta(minutes=1)
+    assert report(onu, replace(health, uptime=660)) == first
+    assert ha.coordinator.data.ap_details[mac].last_update == ha.now
+    assert ap_inventory.ap_rows(ha.coordinator.data)[0]["detail_last_update"] == ha.now.isoformat()
+
+    ha.now += timedelta(minutes=1)
+    changed = report(
+        replace(onu, last_down_cause="dying_gasp", reg_off_time=ha.now, optical_rx_power=-18),
+        replace(health, uptime=10, cpu_usage=25),
+    )
+    assert {key for key in first if first[key] != changed[key]} == {
+        "last_down_cause", "reg_off_time", "optical_rx_power", "last_boot", "cpu_usage",
+    }
+    assert changed["reg_off_time"][0] == ha.now
+    assert changed["last_boot"][0] == ha.now - timedelta(seconds=10)
+
+
+def test_onu_freshness_expires_during_poll_failure_and_recovers(detail_sensors):
+    ha = detail_sensors
+    coordinator = ha.coordinator
+    first, second = "RLGM3BB8DCD0", "RLGM3BB8DCE0"
+    reason = ha.sensors(first)["last_down_cause"]
+    other = ha.sensors(second)["last_down_cause"]
+    assert reason.extra_state_attributes == {"data_fresh": False}
+    offline = models.RltechApDetail(onu_status="offline", last_down_cause="pon_los")
+    coordinator.data = models.RltechData(onu_by_serial={first: offline})
+    ha.sensor._track_onu_freshness(None, ha.entry, coordinator)
+    assert not ha.timers
+    assert reason.extra_state_attributes == {"data_fresh": False}
+    updates = []
+    coordinator.async_add_listener(lambda: updates.append((
+        reason.extra_state_attributes["data_fresh"], other.extra_state_attributes["data_fresh"],
+    )))
+
+    def expire():
+        [(callback, at)] = ha.timers.items()
+        del ha.timers[callback]
+        ha.now = at
+        callback(at)
+
+    first_time = ha.now - timedelta(seconds=60)
+    ap = models.RltechAp(mac="44:95:3B:B8:DC:D0", sn=first, online=True)
+    coordinator.data = models.RltechData(
+        aps={ap.mac: ap},
+        onu_by_serial={
+            first: replace(offline, source_host="olt", last_update=first_time),
+            second: replace(offline, source_host="slave", last_update=ha.now),
+        },
+    )
+    coordinator.async_update_listeners()
+    assert updates[-1] == (True, True)
+    assert len(ha.timers) == 1
+    # A fresh heartbeat cannot renew or postpone an older optical reading.
+    ha.now += timedelta(seconds=120)
+    coordinator.data = mqtt.merge_ap_health_update(
+        coordinator.data, mqtt.MqttApHealthUpdate(mac=ap.mac, cpu_usage=12), now=ha.now,
+    )
+    coordinator.async_update_listeners()
+    assert reason.extra_state_attributes == {"data_fresh": True}
+    expire()
+    assert timedelta(seconds=180) < ha.now - first_time < timedelta(seconds=181)
+    assert updates[-1] == (False, True)
+    assert reason.native_value == "pon_los"
+    expire()
+    assert updates[-1] == (False, False)
+    assert not ha.timers
+
+    for _ in range(2):
+        ha.now += timedelta(minutes=1)
+        coordinator.data = models.RltechData(onu_by_serial={
+            first: replace(offline, source_host="olt", last_update=ha.now),
+        })
+        coordinator.async_update_listeners()
+        assert updates[-1] == (True, False)
+        assert len(ha.timers) == 1
+        assert next(iter(ha.timers.values())) > ha.now + timedelta(seconds=180)
+    for unload in ha.unload:
+        unload()
+    assert not ha.timers
+    coordinator.async_update_listeners()
+    assert not ha.timers
 
 
 def test_device_info_preserves_olt_ap_and_onu_identifiers_and_parent(device_info_api) -> None:

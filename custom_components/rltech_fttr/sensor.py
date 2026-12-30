@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 import logging
 from urllib.parse import urlsplit
 
@@ -24,6 +24,8 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.event import async_call_later
+from homeassistant.util import dt as dt_util
 
 from .const import (
     CONF_AP_AREA_ID,
@@ -63,6 +65,7 @@ from .models import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+_ONU_FRESHNESS = timedelta(seconds=180)
 
 
 def _base_url_to_host(value: str) -> str:
@@ -435,6 +438,55 @@ SENSOR_NAMES = {
 }
 
 
+def _track_onu_freshness(
+    hass: HomeAssistant, entry: ConfigEntry, coordinator: RltechCoordinator,
+) -> None:
+    """Notify sensors when a reading expires, even if all data sources stop."""
+    readings: dict[str, RltechApDetail] | None = None
+    cancel: Callable[[], None] | None = None
+
+    @callback
+    def cancel_expiry() -> None:
+        nonlocal cancel
+        if cancel is not None:
+            cancel()
+            cancel = None
+
+    @callback
+    def expire(_now: datetime) -> None:
+        nonlocal readings, cancel
+        cancel = None
+        readings = None
+        # This also schedules the next expiry if another OLT is still fresh.
+        coordinator.async_update_listeners()
+
+    @callback
+    def schedule() -> None:
+        nonlocal readings, cancel
+        current = coordinator.data.onu_by_serial if coordinator.data else None
+        if current is readings:  # MQTT updates reuse the port-80 snapshot.
+            return
+        readings = current
+        cancel_expiry()
+        if not current:
+            return
+        now = dt_util.utcnow()
+        deadlines = (
+            detail.last_update + _ONU_FRESHNESS
+            for detail in current.values()
+            if detail.last_update is not None
+        )
+        next_expiry = min((at for at in deadlines if at >= now), default=None)
+        if next_expiry is not None:
+            # The reading is still fresh at exactly 180 seconds.
+            delay = (next_expiry - now).total_seconds() + 0.001
+            cancel = async_call_later(hass, delay, expire)
+
+    entry.async_on_unload(coordinator.async_add_listener(schedule))
+    entry.async_on_unload(cancel_expiry)
+    schedule()
+
+
 async def async_setup_entry(
     hass: HomeAssistant,
     entry: ConfigEntry,
@@ -467,6 +519,7 @@ async def async_setup_entry(
         and description.key in MQTT_AP_HEALTH_KEYS
     )
     if hardware_status_enabled:
+        _track_onu_freshness(hass, entry, coordinator)
         entities.extend(
             RltechOltStatusSensor(entry, coordinator, description)
             for description in OLT_SENSORS
@@ -951,12 +1004,14 @@ class RltechApDetailSensor(RltechEntity, SensorEntity):
         return self.entity_description.value_fn(detail) if detail else None
 
     @property
-    def extra_state_attributes(self) -> dict[str, object]:
-        detail = self._detail
-        if detail is None:
+    def extra_state_attributes(self) -> dict[str, bool]:
+        if self.entity_description.key != "last_down_cause":
             return {}
+        detail = self._detail
         return {
-            "last_update": detail.last_update.isoformat() if detail.last_update else None,
+            "data_fresh": detail is not None
+            and detail.last_update is not None
+            and dt_util.utcnow() - detail.last_update <= _ONU_FRESHNESS,
         }
 
     @property
