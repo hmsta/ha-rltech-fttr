@@ -7,6 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 import logging
+from time import monotonic
 from urllib.parse import urlsplit
 
 from homeassistant.components.sensor import (
@@ -66,6 +67,8 @@ from .models import (
 
 _LOGGER = logging.getLogger(__name__)
 _ONU_FRESHNESS = timedelta(seconds=180)
+_AP_CPU_INTERVAL = 300
+_AP_CPU_HIGH = 80
 
 
 def _base_url_to_host(value: str) -> str:
@@ -204,6 +207,7 @@ class ApDetailSensorDescription(SensorEntityDescription):
     """Description for a slow AP detail sensor."""
 
     value_fn: Callable[[RltechApDetail], int | float | str | datetime | None]
+    report_delta: float | None = None
 
 
 AP_DETAIL_SENSORS = (
@@ -261,6 +265,7 @@ AP_DETAIL_SENSORS = (
         state_class=SensorStateClass.MEASUREMENT,
         entity_category=EntityCategory.DIAGNOSTIC,
         value_fn=lambda detail: detail.cpu_usage,
+        report_delta=5,
     ),
     ApDetailSensorDescription(
         key="cpu_temperature",
@@ -271,6 +276,7 @@ AP_DETAIL_SENSORS = (
         state_class=SensorStateClass.MEASUREMENT,
         entity_category=EntityCategory.DIAGNOSTIC,
         value_fn=lambda detail: detail.cpu_temperature,
+        report_delta=2,
     ),
     ApDetailSensorDescription(
         key="memory_usage",
@@ -280,6 +286,7 @@ AP_DETAIL_SENSORS = (
         state_class=SensorStateClass.MEASUREMENT,
         entity_category=EntityCategory.DIAGNOSTIC,
         value_fn=lambda detail: detail.memory_usage,
+        report_delta=2,
     ),
     ApDetailSensorDescription(
         key="flash_usage",
@@ -990,6 +997,9 @@ class RltechApDetailSensor(RltechEntity, SensorEntity):
         self._hardware_id = hardware_id
         self._serial = normalize_sn(hardware_id)
         self._is_ap_health = description.key in MQTT_AP_HEALTH_KEYS
+        self._reported_value: float | None = None
+        self._reported_available = False
+        self._next_cpu_sample = 0.0
         self.entity_description = description
         self._attr_unique_id = child_entity_unique_id(entry.entry_id, hardware_id, description.key)
         self._attr_name = SENSOR_NAMES[description.key]
@@ -1000,8 +1010,55 @@ class RltechApDetailSensor(RltechEntity, SensorEntity):
 
     @property
     def native_value(self) -> int | float | str | datetime | None:
+        if self.entity_description.report_delta is not None:
+            return self._reported_value
         detail = self._detail
         return self.entity_description.value_fn(detail) if detail else None
+
+    async def async_added_to_hass(self) -> None:
+        """Start with the current reading, including after re-enabling an entity."""
+        await super().async_added_to_hass()
+        if (delta := self.entity_description.report_delta) is not None:
+            self._reported_value = None
+            self._reported_available = self.available
+            self._sample_health(delta)
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        """Filter only the HA sensor, leaving live AP data available to the card."""
+        if (delta := self.entity_description.report_delta) is not None:
+            previous = self._reported_value
+            self._sample_health(delta)
+            if (
+                previous == self._reported_value
+                and self.available == self._reported_available
+            ):
+                return
+            self._reported_available = self.available
+        super()._handle_coordinator_update()
+
+    def _sample_health(self, delta: float) -> None:
+        """Compare each sample to the last published value, never a skipped one."""
+        detail = self._detail
+        value = self.entity_description.value_fn(detail) if detail else None
+        if not isinstance(value, (int, float)):
+            self._reported_value = None
+            return
+
+        previous = self._reported_value
+        if self.entity_description.key == "cpu_usage":
+            now = monotonic()
+            # Initial readings, high load and recovery bypass both limits.
+            immediate = previous is None or max(previous, value) >= _AP_CPU_HIGH
+            if not immediate and now < self._next_cpu_sample:
+                return
+            self._next_cpu_sample = now + _AP_CPU_INTERVAL
+            if immediate:
+                self._reported_value = value
+                return
+
+        if previous is None or abs(value - previous) >= delta:
+            self._reported_value = value
 
     @property
     def extra_state_attributes(self) -> dict[str, bool]:

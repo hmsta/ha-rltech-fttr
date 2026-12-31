@@ -97,6 +97,13 @@ def device_info_api(request, monkeypatch):
     class CoordinatorEntity:
         def __init__(self, coordinator):
             self.coordinator = coordinator
+            self.writes = []
+
+        async def async_added_to_hass(self):
+            self.coordinator.async_add_listener(self._handle_coordinator_update)
+
+        def _handle_coordinator_update(self):
+            self.writes.append((self.available, self.native_value))
 
         @classmethod
         def __class_getitem__(cls, _item):
@@ -195,6 +202,7 @@ def detail_sensors(device_info_api, monkeypatch):
     monkeypatch.setattr(sys.modules["homeassistant.core"], "callback", lambda fn: fn, raising=False)
     load_module("const")
     ha.sensor = load_module("sensor")
+    monkeypatch.setattr(ha.sensor, "monotonic", lambda: ha.now.timestamp())
     ha.coordinator = SimpleNamespace(
         data=models.RltechData(),
         child_identities=identifiers.ChildDeviceIdentities("entry", []),
@@ -227,6 +235,7 @@ def test_detail_sensor_reports_only_meaningful_changes(detail_sensors):
     sensors = ha.sensors(serial)
     assert len(sensors) == 11
     for key, sensor in sensors.items():
+        asyncio.run(sensor.async_added_to_hass())
         assert sensor.entity_id == f"sensor.rltech_ap_rlgm3bb8dcd0_{key}"
         assert sensor._attr_unique_id == f"entry_ap_{serial}_{key}"
         assert not getattr(sensor, "_attr_force_update", False)
@@ -238,6 +247,7 @@ def test_detail_sensor_reports_only_meaningful_changes(detail_sensors):
         )
         data = replace(previous, aps={mac: ap}, onu_by_serial=readings)
         ha.coordinator.data = mqtt.merge_ap_health_update(data, heartbeat, now=ha.now)
+        ha.coordinator.async_update_listeners()
         return {
             key: (sensor.native_value, sensor.extra_state_attributes)
             for key, sensor in sensors.items()
@@ -254,13 +264,86 @@ def test_detail_sensor_reports_only_meaningful_changes(detail_sensors):
     ha.now += timedelta(minutes=1)
     changed = report(
         replace(onu, last_down_cause="dying_gasp", reg_off_time=ha.now, optical_rx_power=-18),
-        replace(health, uptime=10, cpu_usage=25),
+        replace(health, uptime=10, cpu_usage=80),
     )
     assert {key for key in first if first[key] != changed[key]} == {
         "last_down_cause", "reg_off_time", "optical_rx_power", "last_boot", "cpu_usage",
     }
     assert changed["reg_off_time"][0] == ha.now
     assert changed["last_boot"][0] == ha.now - timedelta(seconds=10)
+
+
+def test_ap_cpu_sampling_and_immediate_high_load(detail_sensors):
+    ha = detail_sensors
+    ap = models.RltechAp(mac="44:95:3B:B8:DC:D0", sn="RLGM3BB8DCD0", online=True)
+    ha.coordinator.data = models.RltechData(aps={ap.mac: ap})
+    cpu = ha.sensors(ap.sn)["cpu_usage"]
+
+    def report(seconds, value):
+        ha.now += timedelta(seconds=seconds)
+        ha.coordinator.data = mqtt.merge_ap_health_update(
+            ha.coordinator.data, mqtt.MqttApHealthUpdate(mac=ap.mac, cpu_usage=value),
+            now=ha.now,
+        )
+        ha.coordinator.async_update_listeners()
+        assert ap_inventory.ap_rows(ha.coordinator.data)[0]["cpu_usage"] == value
+        return cpu.native_value
+
+    report(0, 20)
+    asyncio.run(cpu.async_added_to_hass())
+    assert cpu.native_value == 20
+    assert report(299, 74) == 20
+    assert report(1, 24) == 20  # No delayed replay of the 74% spike.
+    assert report(1, 25) == 20
+    assert report(299, 25) == 25  # Five points from the last published reading.
+    assert report(300, 20) == 20
+    assert report(300, 79) == 79
+    assert report(1, 80) == 80
+    assert report(1, 81) == 81
+    assert report(1, 81) == 81
+    assert report(1, 79) == 79
+    assert report(299, 12) == 79
+    assert report(1, 12) == 12
+    assert [v for _, v in cpu.writes] == [25, 20, 79, 80, 81, 79, 12]
+
+
+def test_ap_health_deltas_and_offline_recovery(detail_sensors):
+    ha = detail_sensors
+    ap = models.RltechAp(mac="44:95:3B:B8:DC:D0", sn="RLGM3BB8DCD0", online=True)
+    sensors = ha.sensors(ap.sn)
+    keys = ("cpu_usage", "cpu_temperature", "memory_usage", "flash_usage")
+    for key in keys:
+        asyncio.run(sensors[key].async_added_to_hass())
+
+    def report(cpu, temp, memory, flash, online=True):
+        ha.now += timedelta(seconds=10)
+        detail = models.RltechApDetail(
+            mac=ap.mac, cpu_usage=cpu, cpu_temperature=temp,
+            memory_usage=memory, flash_usage=flash,
+        )
+        ha.coordinator.data = models.RltechData(
+            aps={ap.mac: replace(ap, online=online)}, ap_details={ap.mac: detail},
+        )
+        ha.coordinator.async_update_listeners()
+        return tuple(sensors[key].native_value for key in keys)
+
+    assert report(20, 65, 30, 85) == (20, 65, 30, 85)
+    assert report(40, 66, 29, 86) == (20, 65, 30, 86)
+    row = ap_inventory.ap_rows(ha.coordinator.data)[0]
+    assert tuple(row[key] for key in keys) == (40, 66, 29, 86)
+    assert report(40, 67, 28, 86) == (20, 67, 28, 86)
+    assert report(40, 65, 30, 86) == (20, 65, 30, 86)
+    assert report(40, 65, 30, 86, online=False) == (None,) * 4
+    assert report(21, 66, 31, 86) == (21, 66, 31, 86)
+    assert report(None, None, None, 86) == (None, None, None, 86)
+    ha.coordinator.data = None
+    ha.coordinator.async_update_listeners()
+    assert report(None, None, None, 86) == (None, None, None, 86)
+    assert report(0, 65, 30, 86) == (0, 65, 30, 86)
+    assert sensors["cpu_usage"].writes == [
+        (True, 20), (True, None), (True, 21), (True, None),
+        (False, None), (True, None), (True, 0),
+    ]
 
 
 def test_onu_freshness_expires_during_poll_failure_and_recovers(detail_sensors):
