@@ -184,7 +184,7 @@ AP devices keep their current area.
 - AP rows without an `SN` remain visible in the AP table but do not create Home
   Assistant devices.
 
-To reduce recorder writes, AP health sensors compare readings with the last
+To reduce recorder writes, AP and ONU sensors compare readings with the last
 value published to Home Assistant.
 
 - **CPU usage** checks the latest reading every five minutes and reports changes
@@ -192,10 +192,14 @@ value published to Home Assistant.
   back below 80% are reported immediately.
 - **CPU temperature** reports changes of at least 2 °C.
 - **Memory usage** reports changes of at least 2 percentage points.
+- **Optical RX and TX power** report changes of at least 0.5 dB. RX reports
+  every change at or below −23.5 dBm and the first reading back above it.
+  This preserves crossings and recoveries for low-signal alerts at −24 dBm.
+  Alerts set above −23.5 dBm can miss smaller changes.
 
 The first reading, loss of a reading and recovery are always reported immediately.
 The AP table still shows the latest readings at each refresh. These limits do
-not affect OLT sensors, optical readings or polling intervals.
+not affect OLT sensors or polling intervals.
 
 The **Last off reason** sensor (`_last_down_cause`) has a boolean `data_fresh`
 attribute. It is true when the integration has accepted a port 80 reading for

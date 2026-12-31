@@ -7,6 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 import logging
+from math import isclose, isfinite
 from time import monotonic
 from urllib.parse import urlsplit
 
@@ -69,6 +70,8 @@ _LOGGER = logging.getLogger(__name__)
 _ONU_FRESHNESS = timedelta(seconds=180)
 _AP_CPU_INTERVAL = 300
 _AP_CPU_HIGH = 80
+_OPTICAL_POWER_DELTA = 0.5
+_RX_FULL_RESOLUTION_DBM = -23.5
 
 
 def _base_url_to_host(value: str) -> str:
@@ -219,6 +222,7 @@ AP_DETAIL_SENSORS = (
         device_class=SensorDeviceClass.SIGNAL_STRENGTH,
         state_class=SensorStateClass.MEASUREMENT,
         value_fn=lambda detail: detail.optical_rx_power,
+        report_delta=_OPTICAL_POWER_DELTA,
     ),
     ApDetailSensorDescription(
         key="optical_tx_power",
@@ -228,6 +232,7 @@ AP_DETAIL_SENSORS = (
         device_class=SensorDeviceClass.SIGNAL_STRENGTH,
         state_class=SensorStateClass.MEASUREMENT,
         value_fn=lambda detail: detail.optical_tx_power,
+        report_delta=_OPTICAL_POWER_DELTA,
     ),
     ApDetailSensorDescription(
         key="reg_off_time",
@@ -1041,7 +1046,7 @@ class RltechApDetailSensor(RltechEntity, SensorEntity):
         """Compare each sample to the last published value, never a skipped one."""
         detail = self._detail
         value = self.entity_description.value_fn(detail) if detail else None
-        if not isinstance(value, (int, float)):
+        if not isinstance(value, (int, float)) or not isfinite(value):
             self._reported_value = None
             return
 
@@ -1057,7 +1062,17 @@ class RltechApDetailSensor(RltechEntity, SensorEntity):
                 self._reported_value = value
                 return
 
-        if previous is None or abs(value - previous) >= delta:
+        # Preserve both edges of low-RX alerts, including the first recovery.
+        if previous is None or (
+            self.entity_description.key == "optical_rx_power"
+            and min(previous, value) <= _RX_FULL_RESOLUTION_DBM
+        ):
+            self._reported_value = value
+            return
+
+        # Decimal dBm readings exactly 0.5 apart can subtract to just under 0.5.
+        change = abs(value - previous)
+        if change >= delta or isclose(change, delta):
             self._reported_value = value
 
     @property

@@ -346,6 +346,82 @@ def test_ap_health_deltas_and_offline_recovery(detail_sensors):
     ]
 
 
+@pytest.fixture
+def optical_sensors(detail_sensors):
+    """Feed a port-80 ONU reading through the actual sensor listeners each minute."""
+    ha = detail_sensors
+    serial = "RLGM3BB8DCD0"
+    sensors = ha.sensors(serial)
+    rx, tx = sensors["optical_rx_power"], sensors["optical_tx_power"]
+    for sensor in (rx, tx):
+        asyncio.run(sensor.async_added_to_hass())
+
+    def report(rx_power, tx_power=None):
+        ha.now += timedelta(minutes=1)
+        detail = models.RltechApDetail(
+            sn=serial, source_host="olt", last_update=ha.now,
+            onu_status="offline" if rx_power is None else "online",
+            optical_rx_power=rx_power, optical_tx_power=tx_power,
+        )
+        ha.coordinator.data = models.RltechData(onu_by_serial={serial: detail})
+        ha.coordinator.async_update_listeners()
+        return rx.native_value, tx.native_value
+
+    return SimpleNamespace(rx=rx, tx=tx, report=report, coordinator=ha.coordinator)
+
+
+def test_optical_deltas_preserve_live_table_and_recovery(optical_sensors):
+    optical = optical_sensors
+    assert optical.report(-17, -1.78) == (-17, -1.78)
+    assert optical.report(-17.49, -2.27) == (-17, -1.78)
+    row = ap_inventory.ap_rows(optical.coordinator.data)[0]
+    assert (row["optical_rx_power"], row["optical_tx_power"]) == (-17.49, -2.27)
+    assert optical.report(-17.5, -2.28) == (-17.5, -2.28)
+    assert optical.report(-17, -1.78) == (-17, -1.78)
+    assert optical.report(None, None) == (None, None)
+    assert optical.report(-17.01, -1.79) == (-17.01, -1.79)
+    assert len(optical.rx.writes) == len(optical.tx.writes) == 5
+
+
+def test_optical_rx_exception_includes_boundary_and_exit(optical_sensors):
+    optical = optical_sensors
+    for rx in (-23.49, -23.50, -23.51, -23.50, -23.49):
+        assert optical.report(rx, -1.8) == (rx, -1.8)
+    assert optical.report(-23.48, -1.79) == (-23.49, -1.8)
+    assert optical.report(-23.48, -1.79) == (-23.49, -1.8)
+    assert len(optical.rx.writes) == 5
+    assert len(optical.tx.writes) == 1
+
+
+@pytest.mark.parametrize(
+    ("readings", "expected_minutes"),
+    [
+        ([-23.99, -24.01, -24.02, -24.03, -24.04, -24.05, -24.06], [6]),
+        ([-23.49, -24.01, -24.02, -24.00, -24.00, -24.00, -24.00], []),
+        ([-23.99, -24.01, None, -24.01, -24.01, -24.01, -24.01], []),
+        ([-24.00, -24.01, -24.00] + [-24.01] * 6, [8]),
+    ],
+    ids=["sustained", "recovered", "unknown", "second-crossing"],
+)
+def test_low_rx_alert_requires_five_continuous_minutes(
+    optical_sensors, readings, expected_minutes,
+):
+    """Replay the alert's numeric crossing and cancellation rules on HA values."""
+    previous = deadline = None
+    alerts = []
+    for minute, reading in enumerate(readings):
+        current, _ = optical_sensors.report(reading)
+        if current is None or current >= -24:
+            deadline = None
+        elif previous is not None and previous >= -24:
+            deadline = minute + 5
+        if minute == deadline:
+            alerts.append(minute)
+            deadline = None
+        previous = current
+    assert alerts == expected_minutes
+
+
 def test_onu_freshness_expires_during_poll_failure_and_recovers(detail_sensors):
     ha = detail_sensors
     coordinator = ha.coordinator
